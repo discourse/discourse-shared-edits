@@ -7,5 +7,21 @@
 sv:
   shared_edits:
     reason: "Redigerad av: %{users}"
+    errors:
+      state_corrupted: "Dokumentet för gemensam redigering är skadat och kunde inte återställas. Försök igen."
+      state_recovered: "Dokumentet för gemensam redigering var skadat men har återställts. Ladda om sidan för att fortsätta redigera."
+      needs_recovery_text: "Dokumentet för gemensam redigering behöver återställas. Försök igen."
+      recovery_failed: "Det gick inte att återställa dokumentet för gemensam redigering. Ladda om sidan och försök igen."
+      recovery_not_needed: "Återställning är bara möjlig när det gemensamma dokumentet är skadat."
+      commit_failed: "Gemensamma ändringar kunde inte sparas i inlägget."
+      disable_failed: "Det gick inte att inaktivera gemensam redigering eftersom väntande ändringar inte kunde sparas."
+      reset_failed: "Det gick inte att nollställa historiken för gemensam redigering eftersom väntande ändringar inte kunde sparas."
+      blank_state_rejected: "Vi stoppade en gemensam redigering eftersom den skulle radera hela inlägget. Öppna redigeraren igen så att det gemensamma dokumentet uppdateras."
+      invalid_update: "Ändringsdata har fel format. Ladda om sidan och försök igen."
+      post_length_exceeded: "Inlägget är längre än den maximala längden (%{current}/%{max} tecken)"
+      not_initialized: "Gemensam redigering har inte startats för det här inlägget. Ladda om sidan och försök igen."
   site_settings:
     shared_edits_enabled: Aktivera delad, samverkande, redigering på angivna inlägg.
+    shared_edits_editor_mode: "Redigeringsläge för gemensam redigering: markdown använder oformaterad text och rich använder ProseMirror-redigeraren för formaterad text."
+    shared_edits_commit_delay_seconds: "Väntetid i sekunder innan gemensamma ändringar sparas i inlägget. Kortare väntetid sparar oftare, men kan öka belastningen på servern."
+    shared_edits_toggle_allowed_groups: "Grupper som får aktivera eller inaktivera gemensam redigering för inlägg."
