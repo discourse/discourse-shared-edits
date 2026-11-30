@@ -622,18 +622,18 @@ end
 #
 # Table name: shared_edit_revisions
 #
-#  document_id      :uuid
 #  id               :bigint           not null, primary key
-#  post_id          :integer          not null
 #  raw              :text
 #  revision         :text             not null
-#  user_id          :integer          not null
-#  client_id        :string           not null
-#  version          :integer          not null
-#  post_revision_id :integer
 #  state_hash       :string(64)
+#  version          :integer          not null
 #  created_at       :datetime         not null
 #  updated_at       :datetime         not null
+#  client_id        :string           not null
+#  document_id      :uuid
+#  post_id          :integer          not null
+#  post_revision_id :integer
+#  user_id          :integer          not null
 #
 # Indexes
 #
