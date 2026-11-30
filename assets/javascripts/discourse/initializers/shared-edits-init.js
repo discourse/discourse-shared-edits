@@ -189,7 +189,7 @@ function initWithApi(api, siteSettings) {
       class extends Superclass {
         async _findMessages() {
           if (this.composer?.action === SHARED_EDIT_ACTION) {
-            this.set("checkedMessages", true);
+            this.checkedMessages = true;
             return;
           }
 
