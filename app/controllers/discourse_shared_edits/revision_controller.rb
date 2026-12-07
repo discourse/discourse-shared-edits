@@ -70,15 +70,16 @@ module ::DiscourseSharedEdits
         SharedEditRevision.with_commit_lock(@post.id) { SharedEditRevision.commit!(@post.id) }
 
       if commit_result.nil?
-        render json: {
-                 error: Protocol::Errors::COMMIT_FAILED,
-                 message: I18n.t("shared_edits.errors.commit_failed"),
-               },
-               status: :unprocessable_entity
-        return
+        raise SharedEditRevision::CommitRejectedError, I18n.t("shared_edits.errors.commit_failed")
       end
 
       render json: success_json
+    rescue SharedEditRevision::CommitRejectedError => e
+      render json: {
+               error: Protocol::Errors::COMMIT_FAILED,
+               message: e.message,
+             },
+             status: :unprocessable_entity
     end
 
     def revise
@@ -102,7 +103,12 @@ module ::DiscourseSharedEdits
           return
         end
 
-        recovery = StateValidator.recover_from_text(@post.id, params[:recovery_text])
+        recovery =
+          StateValidator.recover_from_text(
+            @post.id,
+            params[:recovery_text],
+            user_id: current_user.id,
+          )
         if recovery[:success]
           publish_resync!(recovery[:new_version])
           render json: {

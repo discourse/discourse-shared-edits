@@ -690,7 +690,11 @@ RSpec.describe DiscourseSharedEdits::StateValidator do
     it "uses the shared edits commit lock during text recovery" do
       allow(SharedEditRevision).to receive(:with_commit_lock).and_call_original
 
-      described_class.recover_from_text(post.id, "Recovered text")
+      described_class.recover_from_text(
+        post.id,
+        "Recovered text",
+        user_id: Discourse.system_user.id,
+      )
 
       expect(SharedEditRevision).to have_received(:with_commit_lock).with(post.id)
     end
@@ -711,7 +715,12 @@ RSpec.describe DiscourseSharedEdits::StateValidator do
 
       initial_count = SharedEditRevision.where(post_id: post.id).count
 
-      result = described_class.recover_from_text(post.id, "Recovered text")
+      result =
+        described_class.recover_from_text(
+          post.id,
+          "Recovered text",
+          user_id: Discourse.system_user.id,
+        )
 
       expect(result[:success]).to eq(true)
       expect(SharedEditRevision.where(post_id: post.id).count).to eq(initial_count + 1)

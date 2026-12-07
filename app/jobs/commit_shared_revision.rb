@@ -8,6 +8,8 @@ module Jobs
         SharedEditRevision.clear_commit_schedule(post_id)
         SharedEditRevision.commit!(post_id)
       end
+    rescue SharedEditRevision::CommitRejectedError => e
+      Rails.logger.warn("[SharedEdits] Cannot commit post #{post_id}: #{e.message}")
     end
   end
 end

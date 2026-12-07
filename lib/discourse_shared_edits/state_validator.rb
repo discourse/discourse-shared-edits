@@ -345,7 +345,7 @@ module DiscourseSharedEdits
         { success: false, message: e.message }
       end
 
-      def recover_from_text(post_id, text)
+      def recover_from_text(post_id, text, user_id:)
         post = Post.find_by(id: post_id)
         return { success: false, message: "Post not found" } if post.nil?
 
@@ -373,7 +373,7 @@ module DiscourseSharedEdits
               SharedEditRevision.create!(
                 post_id: post_id,
                 client_id: "recovery",
-                user_id: Discourse.system_user.id,
+                user_id: user_id,
                 version: next_version,
                 revision: "",
                 raw: initial_state[:state],
