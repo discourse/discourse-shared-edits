@@ -1,4 +1,5 @@
 import { click, getContext, visit, waitUntil } from "@ember/test-helpers";
+import { parsePostData } from "discourse/tests/helpers/create-pretender";
 import { publishToMessageBus } from "discourse/tests/helpers/qunit-helpers";
 import { resetYjsModuleState } from "discourse/plugins/discourse-shared-edits/discourse/lib/shared-edits/yjs-document";
 import { resetProsemirrorExtensionState } from "discourse/plugins/discourse-shared-edits/discourse/lib/shared-edits-prosemirror-extension";
@@ -157,9 +158,6 @@ export function setupSharedEditsPretender(server, helper, options = {}) {
       }
     }
     if (request.requestBody) {
-      const {
-        parsePostData,
-      } = require("discourse/tests/helpers/create-pretender");
       requestBodies.push(parsePostData(request.requestBody));
     }
     return helper.response({ success: "OK" });
