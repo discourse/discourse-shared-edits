@@ -14,6 +14,9 @@ class SharedEditRevision < ActiveRecord::Base
   ACTIVE_SESSION_TTL_SECONDS = 120
   FORCED_SNAPSHOT_THRESHOLD_BYTES = 10.megabytes
 
+  class CommitRejectedError < StandardError
+  end
+
   def self.commit_delay_seconds
     SiteSetting.shared_edits_commit_delay_seconds
   rescue StandardError
@@ -108,27 +111,18 @@ class SharedEditRevision < ActiveRecord::Base
       post.publish_change_to_clients!(:acted)
       true
     else
-      disable_failed = false
       with_commit_lock(post_id) do
-        result = commit!(post_id)
-        if result.nil?
-          latest = SharedEditRevision.where(post_id: post_id).order("version desc").first
-          if latest&.raw.present? && latest.post_revision_id.nil?
-            Rails.logger.warn(
-              "[SharedEdits] Failed to disable shared edits for post #{post_id}: uncommitted changes present",
-            )
-            disable_failed = true
-          end
+        if !commit_before_discard!(post_id)
+          Rails.logger.warn(
+            "[SharedEdits] Failed to disable shared edits for post #{post_id}: uncommitted changes present",
+          )
+          return false
         end
-
-        next if disable_failed
 
         SharedEditRevision.where(post_id: post_id).delete_all
         post.custom_fields.delete(DiscourseSharedEdits::SHARED_EDITS_ENABLED)
         post.custom_fields.delete("shared_edits_editor_usernames")
       end
-
-      return false if disable_failed
 
       post.save_custom_fields
       post.publish_change_to_clients!(:acted)
@@ -202,6 +196,9 @@ class SharedEditRevision < ActiveRecord::Base
       return raw
     end
 
+    editors = pending_editors(post_id, latest.version)
+    ensure_editors_can_post!(post_id, raw, editors)
+
     revisor = PostRevisor.new(post)
     opts = {
       bypass_rate_limiter: true,
@@ -223,8 +220,7 @@ class SharedEditRevision < ActiveRecord::Base
     end
 
     SharedEditRevision.transaction do
-      editor_usernames = collect_editor_usernames(post_id)
-      update_edit_reason(post, post_revision, editor_usernames)
+      update_edit_reason(post, post_revision, editors.map(&:username))
       latest.update!(post_revision_id: post_revision.id)
     end
 
@@ -238,7 +234,18 @@ class SharedEditRevision < ActiveRecord::Base
     raw
   end
 
-  def self.collect_editor_usernames(post_id)
+  def self.commit_before_discard!(post_id)
+    return true if commit!(post_id)
+
+    latest = SharedEditRevision.where(post_id: post_id).order("version desc").first
+    latest&.raw.blank? || latest.post_revision_id.present?
+  rescue CommitRejectedError => e
+    Rails.logger.warn("[SharedEdits] Discarding rejected changes for post #{post_id}: #{e.message}")
+    true
+  end
+  private_class_method :commit_before_discard!
+
+  def self.pending_editors(post_id, version)
     last_committed_version =
       SharedEditRevision
         .where(post_id: post_id)
@@ -247,14 +254,29 @@ class SharedEditRevision < ActiveRecord::Base
 
     editor_ids =
       SharedEditRevision
-        .where(post_id: post_id)
-        .where("version > ?", last_committed_version)
+        .where(post_id: post_id, version: (last_committed_version + 1)..version)
         .distinct
         .pluck(:user_id)
 
-    User.where(id: editor_ids).pluck(:username)
+    editors = User.where(id: editor_ids).to_a
+    if editors.size != editor_ids.size
+      raise CommitRejectedError, I18n.t("shared_edits.errors.commit_failed")
+    end
+
+    editors
   end
-  private_class_method :collect_editor_usernames
+  private_class_method :pending_editors
+
+  def self.ensure_editors_can_post!(post_id, raw, editors)
+    candidate = Post.find(post_id)
+    candidate.raw = raw
+
+    editors.each do |editor|
+      candidate.acting_user = editor
+      raise CommitRejectedError, candidate.errors.full_messages.join(" ") if !candidate.valid?
+    end
+  end
+  private_class_method :ensure_editors_can_post!
 
   def self.update_edit_reason(post, post_revision, new_usernames)
     return if new_usernames.empty?
@@ -310,16 +332,12 @@ class SharedEditRevision < ActiveRecord::Base
     with_commit_lock(post_id) do
       SharedEditRevision.transaction do
         Post.where(id: post_id).lock.pick(:id)
-        result = commit!(post_id)
-        if result.nil?
-          latest = SharedEditRevision.where(post_id: post_id).order("version desc").first
-          if latest&.raw.present? && latest.post_revision_id.nil?
-            Rails.logger.warn(
-              "[SharedEdits] Reset blocked for post #{post_id} because pending changes could not be committed",
-            )
-            reset_failed = true
-            raise ActiveRecord::Rollback
-          end
+        if !commit_before_discard!(post_id)
+          Rails.logger.warn(
+            "[SharedEdits] Reset blocked for post #{post_id} because pending changes could not be committed",
+          )
+          reset_failed = true
+          raise ActiveRecord::Rollback
         end
 
         SharedEditRevision.where(post_id: post_id).delete_all

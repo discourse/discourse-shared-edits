@@ -17,6 +17,20 @@ RSpec.describe DiscourseSharedEdits::RevisionController do
         )
   end
 
+  def latest_state_for(post)
+    SharedEditRevision.where(post_id: post.id).order("version desc").pick(:raw)
+  end
+
+  def shared_edit(post, user, text)
+    SharedEditRevision.revise!(
+      post_id: post.id,
+      user_id: user.id,
+      client_id: "test-#{user.id}",
+      update: DiscourseSharedEdits::Yjs.update_from_state(latest_state_for(post), text),
+      document_version: SharedEditRevision.current_document_version(post.id),
+    )
+  end
+
   describe "#enable" do
     context "when admin" do
       before { sign_in admin }
@@ -114,16 +128,7 @@ RSpec.describe DiscourseSharedEdits::RevisionController do
 
       it "does not disable shared edits when pending changes cannot be committed" do
         SharedEditRevision.toggle_shared_edits!(post1.id, true)
-        state = SharedEditRevision.where(post_id: post1.id).order("version desc").first.raw
-        update = DiscourseSharedEdits::Yjs.update_from_state(state, "pending change")
-
-        SharedEditRevision.revise!(
-          post_id: post1.id,
-          user_id: user.id,
-          client_id: "test",
-          update: update,
-          document_version: SharedEditRevision.current_document_version(post1.id),
-        )
+        shared_edit(post1, user, "pending change")
 
         revision_count = SharedEditRevision.where(post_id: post1.id).count
         post1.topic.update!(closed: true)
@@ -173,10 +178,6 @@ RSpec.describe DiscourseSharedEdits::RevisionController do
     before do
       sign_in admin
       SharedEditRevision.toggle_shared_edits!(post1.id, true)
-    end
-
-    def latest_state_for(post)
-      SharedEditRevision.where(post_id: post.id).order("version desc").limit(1).pluck(:raw).first
     end
 
     it "returns the latest version" do
@@ -289,16 +290,7 @@ RSpec.describe DiscourseSharedEdits::RevisionController do
     it "commits pending changes to the post" do
       SharedEditRevision.toggle_shared_edits!(post1.id, true)
       new_text = "committed content " + post1.raw
-      state = SharedEditRevision.where(post_id: post1.id).order("version desc").first.raw
-      update = DiscourseSharedEdits::Yjs.update_from_state(state, new_text)
-
-      SharedEditRevision.revise!(
-        post_id: post1.id,
-        user_id: user.id,
-        client_id: "test",
-        update: update,
-        document_version: SharedEditRevision.current_document_version(post1.id),
-      )
+      shared_edit(post1, user, new_text)
 
       put "/shared_edits/p/#{post1.id}/commit"
       expect(response.status).to eq(200)
@@ -321,16 +313,7 @@ RSpec.describe DiscourseSharedEdits::RevisionController do
       SharedEditRevision.toggle_shared_edits!(post1.id, true)
       original_raw = post1.raw
       new_text = "pending shared edit on closed topic"
-      state = SharedEditRevision.where(post_id: post1.id).order("version desc").first.raw
-      update = DiscourseSharedEdits::Yjs.update_from_state(state, new_text)
-
-      SharedEditRevision.revise!(
-        post_id: post1.id,
-        user_id: user.id,
-        client_id: "test",
-        update: update,
-        document_version: SharedEditRevision.current_document_version(post1.id),
-      )
+      shared_edit(post1, user, new_text)
 
       post1.topic.update!(closed: true)
 
@@ -343,16 +326,92 @@ RSpec.describe DiscourseSharedEdits::RevisionController do
       post1.reload
       expect(post1.raw).to eq(original_raw)
     end
+
+    context "when a contributor could not post the content" do
+      fab!(:new_user) { Fabricate(:user, trust_level: TrustLevel[0], refresh_auto_groups: true) }
+      fab!(:new_user_post) do
+        Fabricate(:post, user: new_user, raw: "Hello World, testing shared edits")
+      end
+
+      before { SharedEditRevision.toggle_shared_edits!(new_user_post.id, true) }
+
+      it "does not publish a blocked watched word" do
+        Fabricate(:watched_word, word: "forbidden", action: WatchedWord.actions[:block])
+        shared_edit(new_user_post, new_user, "Hello World, forbidden")
+
+        put "/shared_edits/p/#{new_user_post.id}/commit"
+
+        expect(response.status).to eq(422)
+        expect(response.parsed_body["message"]).to include("forbidden")
+        expect(new_user_post.reload.raw).to eq("Hello World, testing shared edits")
+      end
+
+      it "does not publish edits from a contributor who no longer exists" do
+        editor = Fabricate(:user)
+        shared_edit(new_user_post, editor, "Hello World, edited")
+        User.where(id: editor.id).delete_all
+
+        put "/shared_edits/p/#{new_user_post.id}/commit"
+
+        expect(response.status).to eq(422)
+        expect(new_user_post.reload.raw).to eq("Hello World, testing shared edits")
+      end
+
+      it "lets staff reset the rejected changes" do
+        Fabricate(:watched_word, word: "forbidden", action: WatchedWord.actions[:block])
+        shared_edit(new_user_post, new_user, "Hello World, forbidden")
+
+        post "/shared_edits/p/#{new_user_post.id}/reset"
+
+        expect(response.status).to eq(200)
+        expect(SharedEditRevision.latest_raw(new_user_post.id).last).to eq(
+          "Hello World, testing shared edits",
+        )
+      end
+
+      it "does not publish links over the new user limit once a trusted user edits" do
+        shared_edit(
+          new_user_post,
+          new_user,
+          "https://a.example https://b.example https://c.example",
+        )
+        shared_edit(
+          new_user_post,
+          admin,
+          "https://a.example https://b.example https://c.example by admin",
+        )
+
+        put "/shared_edits/p/#{new_user_post.id}/commit"
+
+        expect(response.status).to eq(422)
+        expect(new_user_post.reload.raw).to eq("Hello World, testing shared edits")
+      end
+
+      it "does not publish recovered text the recovering user could not post" do
+        SharedEditRevision.where(post_id: new_user_post.id).update_all(
+          raw: Base64.strict_encode64("corrupted"),
+        )
+        sign_in new_user
+
+        put_revision new_user_post,
+                     params: {
+                       client_id: "abc",
+                       recovery_text: "https://a.example https://b.example https://c.example",
+                     }
+        expect(response.status).to eq(200)
+
+        put "/shared_edits/p/#{new_user_post.id}/commit"
+
+        expect(response.status).to eq(422)
+        expect(new_user_post.reload.raw).to eq("Hello World, testing shared edits")
+      end
+    end
   end
 
   describe "#revise" do
     before do
       sign_in admin
       SharedEditRevision.toggle_shared_edits!(post1.id, true)
-    end
-
-    def latest_state_for(post)
-      SharedEditRevision.where(post_id: post.id).order("version desc").limit(1).pluck(:raw).first
     end
 
     it "can submit edits on a post" do
@@ -765,14 +824,7 @@ RSpec.describe DiscourseSharedEdits::RevisionController do
         client_sv = DiscourseSharedEdits::Yjs.get_state_vector(latest_state)
         client_sv_b64 = Base64.strict_encode64(client_sv.pack("C*"))
 
-        update = DiscourseSharedEdits::Yjs.update_from_state(latest_state, "Server edit")
-        SharedEditRevision.revise!(
-          post_id: post1.id,
-          user_id: admin.id,
-          client_id: "other_client",
-          update: update,
-          document_version: SharedEditRevision.current_document_version(post1.id),
-        )
+        shared_edit(post1, admin, "Server edit")
 
         new_text = "Client edit based on stale state"
         put_revision post1,
@@ -1139,10 +1191,6 @@ RSpec.describe DiscourseSharedEdits::RevisionController do
   end
 
   describe "#reset" do
-    def latest_state_for(post)
-      SharedEditRevision.where(post_id: post.id).order("version desc").limit(1).pluck(:raw).first
-    end
-
     context "when admin" do
       before do
         sign_in admin
@@ -1151,25 +1199,9 @@ RSpec.describe DiscourseSharedEdits::RevisionController do
 
       it "resets history and notifies clients" do
         # Make some edits to build up history
-        state = latest_state_for(post1)
-        update = DiscourseSharedEdits::Yjs.update_from_state(state, "Edit 1")
-        SharedEditRevision.revise!(
-          post_id: post1.id,
-          user_id: admin.id,
-          client_id: "test",
-          update: update,
-          document_version: SharedEditRevision.current_document_version(post1.id),
-        )
+        shared_edit(post1, admin, "Edit 1")
 
-        state = latest_state_for(post1)
-        update = DiscourseSharedEdits::Yjs.update_from_state(state, "Edit 2")
-        SharedEditRevision.revise!(
-          post_id: post1.id,
-          user_id: admin.id,
-          client_id: "test",
-          update: update,
-          document_version: SharedEditRevision.current_document_version(post1.id),
-        )
+        shared_edit(post1, admin, "Edit 2")
 
         expect(SharedEditRevision.where(post_id: post1.id).count).to eq(3)
 
@@ -1194,16 +1226,8 @@ RSpec.describe DiscourseSharedEdits::RevisionController do
       end
 
       it "commits pending changes before reset" do
-        state = latest_state_for(post1)
         new_content = "New content from edit"
-        update = DiscourseSharedEdits::Yjs.update_from_state(state, new_content)
-        SharedEditRevision.revise!(
-          post_id: post1.id,
-          user_id: admin.id,
-          client_id: "test",
-          update: update,
-          document_version: SharedEditRevision.current_document_version(post1.id),
-        )
+        shared_edit(post1, admin, new_content)
 
         post "/shared_edits/p/#{post1.id}/reset"
 
@@ -1213,15 +1237,7 @@ RSpec.describe DiscourseSharedEdits::RevisionController do
       end
 
       it "does not reset history when pending changes cannot be committed" do
-        state = latest_state_for(post1)
-        update = DiscourseSharedEdits::Yjs.update_from_state(state, "pending change before reset")
-        SharedEditRevision.revise!(
-          post_id: post1.id,
-          user_id: admin.id,
-          client_id: "test",
-          update: update,
-          document_version: SharedEditRevision.current_document_version(post1.id),
-        )
+        shared_edit(post1, admin, "pending change before reset")
 
         revision_count = SharedEditRevision.where(post_id: post1.id).count
         post1.topic.update!(closed: true)

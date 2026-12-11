@@ -37,4 +37,17 @@ RSpec.describe Jobs::CommitSharedRevision do
     latest_revision = SharedEditRevision.where(post_id: post.id).order("version desc").first
     expect(latest_revision.post_revision_id).to be_present
   end
+
+  it "keeps rejected revisions pending" do
+    Fabricate(:watched_word, word: "forbidden", action: WatchedWord.actions[:block])
+    SharedEditRevision.revise!(
+      post_id: post.id,
+      user_id: user.id,
+      client_id: "test-client",
+      update: DiscourseSharedEdits::Yjs.update_from_state(latest_state, "forbidden"),
+      document_version: SharedEditRevision.current_document_version(post.id),
+    )
+
+    expect { described_class.new.execute(post_id: post.id) }.not_to change { post.reload.raw }
+  end
 end
