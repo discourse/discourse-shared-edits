@@ -5,220 +5,162 @@ module ::DiscourseSharedEdits
     requires_plugin PLUGIN_NAME
 
     requires_login
-    before_action :ensure_logged_in, :ensure_shared_edits
-    before_action :load_post, only: %i[latest commit revise health recover reset]
+    before_action :load_post
     before_action :ensure_shared_edits_enabled_for_post, only: %i[latest commit revise]
     skip_before_action :preload_json, :check_xhr
 
+    rescue_from StateValidator::UnexpectedBlankStateError do |e|
+      Rails.logger.warn("[SharedEdits] Rejected blank update for post #{@post.id}: #{e.message}")
+      render_error(Protocol::Errors::BLANK_STATE_REJECTED, :unprocessable_entity)
+    end
+
+    rescue_from StateValidator::InvalidUpdateError do |e|
+      Rails.logger.warn("[SharedEdits] Invalid update payload for post #{@post.id}: #{e.message}")
+      render_error(Protocol::Errors::INVALID_UPDATE, :bad_request)
+    end
+
+    rescue_from StateValidator::PostLengthExceededError do |e|
+      render_error(
+        Protocol::Errors::POST_LENGTH_EXCEEDED,
+        :unprocessable_entity,
+        message:
+          I18n.t(
+            "shared_edits.errors.post_length_exceeded",
+            current: e.current_length,
+            max: e.max_length,
+          ),
+      )
+    end
+
+    rescue_from StateValidator::BlockedWordsError do |e|
+      render_error(Protocol::Errors::BLOCKED_WORDS, :unprocessable_entity, message: e.message)
+    end
+
+    rescue_from StateValidator::StateCorruptionError do |e|
+      Rails.logger.warn("[SharedEdits] State corrupted for post #{@post.id}: #{e.message}")
+      render_error(Protocol::Errors::NEEDS_RECOVERY_TEXT, :conflict)
+    end
+
+    rescue_from StateValidator::DocumentReplacedError do |e|
+      render json: {
+               error: Protocol::Errors::STATE_RECOVERED,
+               document_version: e.document_version,
+             },
+             status: :conflict
+    end
+
+    rescue_from StateValidator::StateDivergedError do |e|
+      render json: {
+               error: Protocol::Errors::STATE_DIVERGED,
+               missing_update: e.missing_update,
+             },
+             status: :conflict
+    end
+
+    rescue_from StateValidator::SharedEditsNotInitializedError do
+      render_error(Protocol::Errors::NOT_INITIALIZED, :conflict)
+    end
+
     def enable
-      post = Post.find(params[:post_id].to_i)
-      guardian.ensure_can_see!(post)
+      guardian.ensure_can_see!(@post)
       guardian.ensure_can_toggle_shared_edits!
-      SharedEditRevision.toggle_shared_edits!(post.id, true)
+      SharedEditRevision.toggle_shared_edits!(@post.id, true)
       render json: success_json
     end
 
     def disable
-      post = Post.find(params[:post_id].to_i)
-      guardian.ensure_can_see!(post)
+      guardian.ensure_can_see!(@post)
       guardian.ensure_can_toggle_shared_edits!
-      disabled = SharedEditRevision.toggle_shared_edits!(post.id, false)
-      if !disabled
-        render json: {
-                 error: Protocol::Errors::DISABLE_FAILED,
-                 message: I18n.t("shared_edits.errors.disable_failed"),
-               },
-               status: :unprocessable_entity
-        return
+
+      if !SharedEditRevision.toggle_shared_edits!(@post.id, false)
+        return render_error(Protocol::Errors::DISABLE_FAILED, :unprocessable_entity)
       end
+
       render json: success_json
     end
 
     def latest
       guardian.ensure_can_edit!(@post)
 
-      begin
-        revision = SharedEditRevision.where(post_id: @post.id).order("version desc").first
-        raise Discourse::NotFound if revision.nil?
-        if revision.raw.blank?
-          raise DiscourseSharedEdits::StateValidator::StateCorruptionError.new(
-                  "Latest revision has empty state",
-                  post_id: @post.id,
-                )
-        end
-
-        SharedEditRevision.mark_session_active!(@post.id)
-        render json: latest_response(revision)
-      rescue MiniRacer::RuntimeError,
-             MiniRacer::ParseError,
-             ArgumentError,
-             StateValidator::StateCorruptionError => e
-        Rails.logger.warn("[SharedEdits] State corrupted for post #{@post.id}: #{e.message}")
-        render json: {
-                 error: Protocol::Errors::NEEDS_RECOVERY_TEXT,
-                 message: I18n.t("shared_edits.errors.needs_recovery_text"),
-               },
-               status: :conflict
+      revision = SharedEditRevision.where(post_id: @post.id).order("version desc").first
+      raise Discourse::NotFound if revision.nil?
+      if revision.raw.blank?
+        raise StateValidator::StateCorruptionError, "Latest revision has empty state"
       end
+
+      SharedEditRevision.mark_session_active!(@post.id)
+      render json: {
+               raw: DiscourseSharedEdits::Yjs.text_from_state(revision.raw),
+               version: revision.version,
+               document_version: revision.document_id,
+               state: revision.raw,
+               message_bus_last_id:
+                 MessageBus.last_id(SharedEditRevision.message_bus_channel(@post.id)),
+             }
+    rescue MiniRacer::RuntimeError, MiniRacer::ParseError, ArgumentError => e
+      raise StateValidator::StateCorruptionError, e.message
     end
 
     def commit
-      params.require(:post_id)
-
       guardian.ensure_can_edit!(@post)
-      commit_result =
-        SharedEditRevision.with_commit_lock(@post.id) { SharedEditRevision.commit!(@post.id) }
 
-      if commit_result.nil?
-        render json: {
-                 error: Protocol::Errors::COMMIT_FAILED,
-                 message: I18n.t("shared_edits.errors.commit_failed"),
-               },
-               status: :unprocessable_entity
-        return
-      end
+      committed =
+        SharedEditRevision.with_commit_lock(@post.id) { SharedEditRevision.commit!(@post.id) }
+      return render_error(Protocol::Errors::COMMIT_FAILED, :unprocessable_entity) if committed.nil?
 
       render json: success_json
     end
 
     def revise
       params.require(:client_id)
-
       guardian.ensure_can_edit!(@post)
+
       client_id = params[:client_id]
 
-      if params[:recovery_text].present?
-        return if !ensure_valid_client_id!(client_id)
-
-        RateLimiter.new(current_user, "shared-edit-recover-#{@post.id}", 20, 1.minute).performed!
-
-        health = StateValidator.health_check(@post.id)
-        if health[:state] == :initialized && health[:healthy]
-          render json: {
-                   error: Protocol::Errors::RECOVERY_NOT_NEEDED,
-                   message: I18n.t("shared_edits.errors.recovery_not_needed"),
-                 },
-                 status: :conflict
-          return
-        end
-
-        recovery = StateValidator.recover_from_text(@post.id, params[:recovery_text])
-        if recovery[:success]
-          publish_resync!(recovery[:new_version])
-          render json: {
-                   error: Protocol::Errors::STATE_RECOVERED_FROM_CLIENT,
-                   version: recovery[:new_version],
-                 },
-                 status: :ok
-        else
-          render json: {
-                   error: Protocol::Errors::RECOVERY_FAILED,
-                   message: recovery[:message],
-                 },
-                 status: :unprocessable_entity
-        end
-        return
-      end
+      return recover_from_client_text(client_id) if params[:recovery_text].present?
 
       requested_document_version = params[:document_version]
       current_document_version = SharedEditRevision.current_document_version(@post.id)
-      current_document_version =
-        SharedEditRevision.ensure_document_version!(@post.id) if current_document_version.nil?
+      current_document_version ||= SharedEditRevision.ensure_document_version!(@post.id)
       if requested_document_version.nil? &&
            current_document_version == SharedEditRevision.legacy_document_id(@post.id)
         requested_document_version = current_document_version
       end
       if requested_document_version.to_s != current_document_version.to_s
-        render json: {
-                 error: Protocol::Errors::STATE_RECOVERED,
-                 document_version: current_document_version,
-               },
-               status: :conflict
-        return
+        raise StateValidator::DocumentReplacedError.new(document_version: current_document_version)
       end
 
-      cursor_params = params[:cursor]
-      cursor_hash =
-        case cursor_params
-        when ActionController::Parameters
-          cursor_params.permit(:start, :end, :direction).to_h
-        when Hash
-          cursor_params.slice(:start, :end, :direction, "start", "end", "direction")
-        end
-      cursor_hash = cursor_hash&.transform_keys(&:to_s)&.compact
-      if cursor_hash.present? && !StateValidator.validate_cursor(cursor_hash)[:valid]
-        render json: failed_json, status: :bad_request
-        return
+      if params[:cursor].is_a?(ActionController::Parameters)
+        cursor = params[:cursor].permit(:start, :end, :direction).to_h.compact
+      end
+      if cursor.present? && !StateValidator.validate_cursor(cursor)[:valid]
+        return render json: failed_json, status: :bad_request
       end
 
       awareness = params[:awareness]
-      if awareness.present?
-        validation = StateValidator.validate_awareness(awareness)
-        unless validation[:valid]
-          render json: failed_json, status: :bad_request
-          return
-        end
+      if awareness.present? && !StateValidator.validate_awareness(awareness)[:valid]
+        return render json: failed_json, status: :bad_request
       end
 
       if params[:update].blank?
-        if ActiveModel::Type::Boolean.new.cast(params[:heartbeat])
-          return if !ensure_valid_client_id!(client_id)
+        return heartbeat(client_id) if ActiveModel::Type::Boolean.new.cast(params[:heartbeat])
+        return render json: failed_json, status: :bad_request if awareness.blank? && cursor.blank?
 
-          RateLimiter.new(
-            current_user,
-            "shared-edit-heartbeat-#{@post.id}",
-            10,
-            1.minute,
-          ).performed!
-          SharedEditRevision.mark_session_active!(@post.id)
-          render json: success_json
-        elsif awareness.present? || cursor_hash.present?
-          return if !ensure_valid_client_id!(client_id)
-
-          RateLimiter.new(
-            current_user,
-            "shared-edit-presence-#{@post.id}",
-            600,
-            1.minute,
-          ).performed!
-          message = {
-            client_id: client_id,
-            user_id: current_user.id,
-            username: current_user.username,
-            document_version: current_document_version,
-          }
-          message[:awareness] = awareness if awareness.present?
-          message[:cursor] = cursor_hash if cursor_hash.present?
-          SharedEditRevision.mark_session_active!(@post.id)
-          @post.publish_message!(
-            SharedEditRevision.message_bus_channel(@post.id),
-            message,
-            max_backlog_age: SharedEditRevision::MESSAGE_BUS_MAX_BACKLOG_AGE,
-            max_backlog_size: SharedEditRevision::MESSAGE_BUS_MAX_BACKLOG_SIZE,
-          )
-          render json: success_json
-        else
-          render json: failed_json, status: :bad_request
-        end
-        return
+        return publish_presence(client_id, current_document_version, cursor, awareness)
       end
 
       RateLimiter.new(current_user, "shared-edit-revise-#{@post.id}", 120, 1.minute).performed!
-      allow_blank_state =
-        if guardian.can_toggle_shared_edits?
-          ActiveModel::Type::Boolean.new.cast(params[:allow_blank_state])
-        else
-          false
-        end
 
       DiscourseSharedEdits::Revise.call(
         post: @post,
         current_user: current_user,
         client_id: client_id,
         update: params[:update],
-        cursor: cursor_hash,
+        cursor: cursor,
         awareness: awareness,
-        allow_blank_state: allow_blank_state,
+        allow_blank_state:
+          guardian.can_toggle_shared_edits? &&
+            ActiveModel::Type::Boolean.new.cast(params[:allow_blank_state]),
         state_vector: params[:state_vector],
         document_version: requested_document_version,
       ) do |result|
@@ -228,91 +170,15 @@ module ::DiscourseSharedEdits
           render json: response
         end
 
-        on_failure do
-          render json: {
-                   error: Protocol::Errors::INVALID_UPDATE,
-                   message: I18n.t("shared_edits.errors.invalid_update"),
-                 },
-                 status: :unprocessable_entity
-        end
+        on_failure { render_error(Protocol::Errors::INVALID_UPDATE, :unprocessable_entity) }
       end
-    rescue StateValidator::UnexpectedBlankStateError => e
-      Rails.logger.warn(
-        "[SharedEdits] Rejected blank update for post #{params[:post_id]}: #{e.message}",
-      )
-      render json: {
-               error: Protocol::Errors::BLANK_STATE_REJECTED,
-               message: I18n.t("shared_edits.errors.blank_state_rejected"),
-             },
-             status: :unprocessable_entity
-    rescue StateValidator::InvalidUpdateError => e
-      Rails.logger.warn(
-        "[SharedEdits] Invalid update payload for post #{params[:post_id]}: #{e.message}",
-      )
-      render json: {
-               error: Protocol::Errors::INVALID_UPDATE,
-               message: I18n.t("shared_edits.errors.invalid_update"),
-             },
-             status: :bad_request
-    rescue StateValidator::PostLengthExceededError => e
-      Rails.logger.warn(
-        "[SharedEdits] Post length exceeded for post #{params[:post_id]}: #{e.message}",
-      )
-      render json: {
-               error: Protocol::Errors::POST_LENGTH_EXCEEDED,
-               message:
-                 I18n.t(
-                   "shared_edits.errors.post_length_exceeded",
-                   current: e.current_length,
-                   max: e.max_length,
-                 ),
-               current_length: e.current_length,
-               max_length: e.max_length,
-             },
-             status: :unprocessable_entity
-    rescue StateValidator::StateCorruptionError => e
-      Rails.logger.warn(
-        "[SharedEdits] State corruption in revise for post #{params[:post_id]}: #{e.message}",
-      )
-
-      render json: {
-               error: Protocol::Errors::NEEDS_RECOVERY_TEXT,
-               message: I18n.t("shared_edits.errors.needs_recovery_text"),
-             },
-             status: :conflict
-    rescue StateValidator::DocumentReplacedError => e
-      render json: {
-               error: Protocol::Errors::STATE_RECOVERED,
-               document_version: e.document_version,
-             },
-             status: :conflict
-    rescue StateValidator::StateDivergedError => e
-      Rails.logger.info("[SharedEdits] State diverged for post #{params[:post_id]}: #{e.message}")
-
-      render json: {
-               error: Protocol::Errors::STATE_DIVERGED,
-               missing_update: e.missing_update,
-             },
-             status: :conflict
-    rescue StateValidator::SharedEditsNotInitializedError => e
-      Rails.logger.info(
-        "[SharedEdits] Shared edits not initialized for post #{params[:post_id]}: #{e.message}",
-      )
-
-      render json: {
-               error: Protocol::Errors::NOT_INITIALIZED,
-               message: I18n.t("shared_edits.errors.not_initialized"),
-             },
-             status: :conflict
     end
 
     def health
       guardian.ensure_can_see!(@post)
       guardian.ensure_can_toggle_shared_edits!
 
-      health = StateValidator.health_check(@post.id)
-
-      render json: health
+      render json: StateValidator.health_check(@post.id)
     end
 
     def recover
@@ -331,13 +197,10 @@ module ::DiscourseSharedEdits
           force: ActiveModel::Type::Boolean.new.cast(params[:force]),
           skip_rate_limit: true,
         )
+      return render json: result, status: :unprocessable_entity if !result[:success]
 
-      if result[:success]
-        publish_resync!(result[:new_version])
-        render json: result
-      else
-        render json: result, status: :unprocessable_entity
-      end
+      publish_resync!(result[:new_version])
+      render json: result
     end
 
     def reset
@@ -346,55 +209,88 @@ module ::DiscourseSharedEdits
       RateLimiter.new(current_user, "shared-edit-reset-#{@post.id}", 10, 1.minute).performed!
 
       new_version = SharedEditRevision.reset_history!(@post.id)
-      if new_version.nil?
-        render json: {
-                 error: Protocol::Errors::RESET_FAILED,
-                 message: I18n.t("shared_edits.errors.reset_failed"),
-               },
-               status: :unprocessable_entity
-        return
-      end
+      return render_error(Protocol::Errors::RESET_FAILED, :unprocessable_entity) if new_version.nil?
 
       publish_resync!(new_version)
-
       render json: { success: true, version: new_version }
     end
 
-    protected
-
-    def ensure_shared_edits
-      raise Discourse::InvalidAccess if !SiteSetting.shared_edits_enabled
-    end
+    private
 
     def load_post
       @post = Post.find(params[:post_id].to_i)
     end
 
     def ensure_shared_edits_enabled_for_post
-      unless @post.custom_fields[DiscourseSharedEdits::SHARED_EDITS_ENABLED]
-        raise Discourse::NotFound
-      end
+      raise Discourse::NotFound if !@post.custom_fields[DiscourseSharedEdits::SHARED_EDITS_ENABLED]
     end
 
-    def latest_response(revision)
-      {
-        raw: DiscourseSharedEdits::Yjs.text_from_state(revision.raw),
-        version: revision.version,
-        document_version: revision.document_id,
-        state: revision.raw,
-        message_bus_last_id: MessageBus.last_id(SharedEditRevision.message_bus_channel(@post.id)),
+    def recover_from_client_text(client_id)
+      ensure_valid_client_id!(client_id)
+      RateLimiter.new(current_user, "shared-edit-recover-#{@post.id}", 20, 1.minute).performed!
+
+      health = StateValidator.health_check(@post.id)
+      if health[:state] == :initialized && health[:healthy]
+        return render_error(Protocol::Errors::RECOVERY_NOT_NEEDED, :conflict)
+      end
+
+      recovery = StateValidator.recover_from_text(@post.id, params[:recovery_text])
+      if !recovery[:success]
+        return(
+          render_error(
+            Protocol::Errors::RECOVERY_FAILED,
+            :unprocessable_entity,
+            message: recovery[:message],
+          )
+        )
+      end
+
+      publish_resync!(recovery[:new_version])
+      render json: {
+               error: Protocol::Errors::STATE_RECOVERED_FROM_CLIENT,
+               version: recovery[:new_version],
+             }
+    end
+
+    def heartbeat(client_id)
+      ensure_valid_client_id!(client_id)
+      RateLimiter.new(current_user, "shared-edit-heartbeat-#{@post.id}", 10, 1.minute).performed!
+
+      SharedEditRevision.mark_session_active!(@post.id)
+      render json: success_json
+    end
+
+    def publish_presence(client_id, document_version, cursor, awareness)
+      ensure_valid_client_id!(client_id)
+      RateLimiter.new(current_user, "shared-edit-presence-#{@post.id}", 600, 1.minute).performed!
+
+      message = {
+        client_id: client_id,
+        user_id: current_user.id,
+        username: current_user.username,
+        document_version: document_version,
       }
+      message[:awareness] = awareness if awareness.present?
+      message[:cursor] = cursor if cursor.present?
+
+      SharedEditRevision.mark_session_active!(@post.id)
+      publish!(message)
+      render json: success_json
     end
 
     def publish_resync!(version)
+      publish!(
+        action: Protocol::MessageActions::RESYNC,
+        replace: true,
+        version: version,
+        document_version: SharedEditRevision.current_document_version(@post.id),
+      )
+    end
+
+    def publish!(message)
       @post.publish_message!(
         SharedEditRevision.message_bus_channel(@post.id),
-        {
-          action: Protocol::MessageActions::RESYNC,
-          replace: true,
-          version: version,
-          document_version: SharedEditRevision.current_document_version(@post.id),
-        },
+        message,
         max_backlog_age: SharedEditRevision::MESSAGE_BUS_MAX_BACKLOG_AGE,
         max_backlog_size: SharedEditRevision::MESSAGE_BUS_MAX_BACKLOG_SIZE,
       )
@@ -402,14 +298,11 @@ module ::DiscourseSharedEdits
 
     def ensure_valid_client_id!(client_id)
       validation = StateValidator.validate_client_id(client_id)
-      return true if validation[:valid]
+      raise StateValidator::InvalidUpdateError, validation[:error] if !validation[:valid]
+    end
 
-      render json: {
-               error: Protocol::Errors::INVALID_UPDATE,
-               message: I18n.t("shared_edits.errors.invalid_update"),
-             },
-             status: :bad_request
-      false
+    def render_error(code, status, message: I18n.t("shared_edits.errors.#{code}"))
+      render json: { error: code, message: message }, status: status
     end
   end
 end

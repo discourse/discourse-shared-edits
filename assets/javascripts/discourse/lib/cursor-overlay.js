@@ -1,5 +1,11 @@
 import getCaretCoordinates from "../lib/caret-coordinates";
 
+const CURSOR_COLOR_COUNT = 7;
+
+export function cursorColor(id) {
+  return `var(--shared-edit-color-${((id || 0) % CURSOR_COLOR_COUNT) + 1})`;
+}
+
 export default class CursorOverlay {
   constructor(textarea) {
     this.textarea = textarea;
@@ -141,11 +147,7 @@ export default class CursorOverlay {
       cursor.height = viewCoords.height;
 
       const isFirstLine = viewCoords.top < (viewCoords.height || 20) * 1.2;
-      if (isFirstLine) {
-        cursor.label.classList.add("shared-edits-cursor__label--bottom");
-      } else {
-        cursor.label.classList.remove("shared-edits-cursor__label--bottom");
-      }
+      cursor.label.classList.toggle("--below", isFirstLine);
       cursor.element.style.display = "block";
       this.renderCursor(cursor);
     } else {
@@ -171,7 +173,7 @@ export default class CursorOverlay {
     const el = document.createElement("div");
     el.className = "shared-edits-cursor";
 
-    const color = this.getColor(user.user_id);
+    const color = cursorColor(user.user_id);
     el.style.borderColor = color;
 
     const label = document.createElement("div");
@@ -205,11 +207,6 @@ export default class CursorOverlay {
       cursor.relativePosition = null;
       cursor.element.style.display = "none";
     }
-  }
-
-  getColor(id) {
-    const index = (id || 0) % 7;
-    return `var(--shared-edit-color-${index + 1})`;
   }
 
   destroy() {

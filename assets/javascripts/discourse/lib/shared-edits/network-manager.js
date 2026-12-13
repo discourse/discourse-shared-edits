@@ -14,12 +14,17 @@ import { computeStateHash, triggerYjsLoad } from "./yjs-document";
 const THROTTLE_SAVE = 500;
 const ACTIVE_SESSION_HEARTBEAT_INTERVAL = 30_000;
 const MESSAGE_BUS_CHANNEL_PREFIX = "/shared_edits";
-const MAX_PENDING_UPDATES = 100;
 const MAX_RETRY_ATTEMPTS = 3;
-const STATE_HASH_SYNC_TIMEOUT = 5000; // 5 seconds to reach target hash
+const STATE_HASH_SYNC_TIMEOUT = 5000;
 
 function messageBusChannel(postId) {
   return `${MESSAGE_BUS_CHANNEL_PREFIX}/${postId}`;
+}
+
+function isBlockedWords(error) {
+  return (
+    error?.jqXHR?.responseJSON?.error === SHARED_EDITS_ERRORS.BLOCKED_WORDS
+  );
 }
 
 export default class NetworkManager {
@@ -35,11 +40,10 @@ export default class NetworkManager {
   documentVersion = null;
   skipNextStateVector = false; // Skip state vector validation after resync
 
-  // State hash sync tracking
   #targetStateHash = null;
   #hashSyncTimeoutId = null;
   #getDoc = null;
-  #lastVerifiedHash = null; // Cache to avoid redundant hash computation
+  #lastVerifiedHash = null;
 
   #sendUpdatesThrottleId = null;
   #heartbeatIntervalId = null;
@@ -93,11 +97,10 @@ export default class NetworkManager {
       );
     }
 
-    // Parse update from base64 if present
     const parsedMessage = { ...message };
     if (message.update) {
       parsedMessage.updateBinary = base64ToUint8Array(message.update);
-      this.#lastVerifiedHash = null; // Invalidate cache when doc changes
+      this.#lastVerifiedHash = null;
     }
     if (message.awareness) {
       parsedMessage.awarenessBinary = base64ToUint8Array(message.awareness);
@@ -116,8 +119,6 @@ export default class NetworkManager {
     this.#getRecoveryText = getRecoveryText;
     this.#request = request;
   }
-
-  // API calls
 
   async fetchState(postId) {
     const url = `/shared_edits/p/${postId}.json`;
@@ -156,14 +157,14 @@ export default class NetworkManager {
   }
 
   async commitEdits(postId) {
-    await ajax(`/shared_edits/p/${postId}/commit.json`, { method: "PUT" });
+    await this.#request(`/shared_edits/p/${postId}/commit.json`, {
+      method: "PUT",
+    });
   }
-
-  // Update management
 
   queueUpdate(update) {
     this.pendingUpdates.push(update);
-    this.#lastVerifiedHash = null; // Invalidate cache when doc changes
+    this.#lastVerifiedHash = null;
     this.#sendUpdatesThrottled();
   }
 
@@ -197,8 +198,6 @@ export default class NetworkManager {
     this.onSendUpdates?.();
   }
 
-  // Called by the orchestrator service to actually send updates
-  // Returns { resynced: true } if a recovery-related 409 triggered a resync
   sendUpdates(postId, options = {}) {
     const generation = this.#generation;
     const send = this.#sendChain.then(() =>
@@ -254,7 +253,7 @@ export default class NetworkManager {
       }
     }
 
-    let sentUpdates = [];
+    let sentPayload = null;
 
     if (hasDocUpdates) {
       const { payload, deferredUpdates } =
@@ -262,12 +261,8 @@ export default class NetworkManager {
       if (generation !== this.#generation) {
         return { resynced: true, discarded: true };
       }
-      const queuedDuringMerge = this.pendingUpdates;
-      this.pendingUpdates = deferredUpdates.concat(queuedDuringMerge);
-      sentUpdates = updatesToSend.slice(
-        0,
-        updatesToSend.length - deferredUpdates.length
-      );
+      this.pendingUpdates = deferredUpdates.concat(this.pendingUpdates);
+      sentPayload = payload;
       if (payload) {
         data.update = uint8ArrayToBase64(payload);
 
@@ -308,21 +303,23 @@ export default class NetworkManager {
         this.skipNextStateVector = false;
       }
 
-      // Store getDoc for hash verification
       this.#getDoc = getDoc;
 
-      // Process state_hash from server response for sync verification
       if (response?.state_hash) {
         this.#processServerStateHash(response.state_hash, getDoc);
       }
 
-      return { resynced: false };
+      return { resynced: false, accepted: Boolean(sentPayload) };
     } catch (e) {
       if (generation !== this.#generation) {
         return { resynced: true, discarded: true };
       }
 
-      // Handle corruption that needs client text for recovery
+      if (isBlockedWords(e)) {
+        this.#requeue(sentPayload);
+        throw e;
+      }
+
       if (
         e.jqXHR?.status === 409 &&
         e.jqXHR?.responseJSON?.error === SHARED_EDITS_ERRORS.NEEDS_RECOVERY_TEXT
@@ -331,20 +328,25 @@ export default class NetworkManager {
         if (recoveryText != null) {
           debugLog("Corruption detected, sending recovery text");
           try {
-            const retryResult = await ajax(`/shared_edits/p/${postId}.json`, {
-              method: "PUT",
-              data: {
-                client_id: data.client_id,
-                recovery_text: recoveryText,
-              },
-            });
+            const retryResult = await this.#request(
+              `/shared_edits/p/${postId}.json`,
+              {
+                method: "PUT",
+                data: {
+                  client_id: data.client_id,
+                  recovery_text: recoveryText,
+                },
+              }
+            );
             debugLog("Recovery successful, version:", retryResult.version);
             this.#retryCount = 0;
-            // Trigger resync to reinitialize local Y.Doc with the server's fresh state
-            // This ensures the local doc matches exactly what the server accepted
             this.#onResync?.({ replace: true });
-            return { resynced: true, recovered: true };
+            return { resynced: true, recovered: true, accepted: true };
           } catch (retryError) {
+            if (isBlockedWords(retryError)) {
+              this.#requeue(sentPayload);
+              throw retryError;
+            }
             debugError("Recovery with client text failed:", retryError);
           }
         }
@@ -362,7 +364,6 @@ export default class NetworkManager {
         return { resynced: true };
       }
 
-      // Handle state divergence - client is behind server
       if (
         e.jqXHR?.status === 409 &&
         e.jqXHR?.responseJSON?.error === SHARED_EDITS_ERRORS.STATE_DIVERGED &&
@@ -378,18 +379,14 @@ export default class NetworkManager {
             );
             Y.applyUpdate(doc, missingUpdate, "remote");
 
-            // Re-queue the failed updates to try again with the now-synced state
-            if (sentUpdates.length && this.#retryCount <= MAX_RETRY_ATTEMPTS) {
-              const combined = sentUpdates.concat(this.pendingUpdates);
-              this.pendingUpdates = combined.slice(0, MAX_PENDING_UPDATES);
+            if (sentPayload && this.#retryCount <= MAX_RETRY_ATTEMPTS) {
+              this.#requeue(sentPayload);
               this.#retryCount++;
-              // Trigger immediate retry
               this.#sendUpdatesThrottled();
               return { resynced: false, appliedMissingUpdate: true };
             }
           }
         }
-        // If we couldn't apply the missing update, trigger full resync
         this.#retryCount = 0;
         this.#onResync?.();
         return { resynced: true };
@@ -397,10 +394,8 @@ export default class NetworkManager {
 
       this.#retryCount++;
 
-      // Re-queue failed updates with bounded retry
-      if (sentUpdates.length && this.#retryCount <= MAX_RETRY_ATTEMPTS) {
-        const combined = sentUpdates.concat(this.pendingUpdates);
-        this.pendingUpdates = combined.slice(0, MAX_PENDING_UPDATES);
+      if (sentPayload && this.#retryCount <= MAX_RETRY_ATTEMPTS) {
+        this.#requeue(sentPayload);
       } else if (this.#retryCount > MAX_RETRY_ATTEMPTS) {
         debugError("Max retries exceeded, triggering resync");
         this.#retryCount = 0;
@@ -418,6 +413,12 @@ export default class NetworkManager {
     } finally {
       this.inFlightRequest = null;
       this.ajaxInProgress = false;
+    }
+  }
+
+  #requeue(payload) {
+    if (payload) {
+      this.pendingUpdates = [payload, ...this.pendingUpdates];
     }
   }
 
@@ -480,8 +481,6 @@ export default class NetworkManager {
     }
   }
 
-  // MessageBus subscription
-
   subscribe(postId, lastId) {
     if (!postId) {
       return;
@@ -540,8 +539,6 @@ export default class NetworkManager {
     this.#getDoc = null;
   }
 
-  // State hash sync methods
-
   #processServerStateHash(serverHash, getDoc) {
     if (!serverHash) {
       return;
@@ -549,7 +546,6 @@ export default class NetworkManager {
 
     this.#targetStateHash = serverHash;
 
-    // Compute local hash asynchronously and verify
     this.#verifyStateHash(getDoc);
   }
 
@@ -559,7 +555,6 @@ export default class NetworkManager {
       return;
     }
 
-    // Skip recomputation if we already verified this target hash
     if (this.#lastVerifiedHash === this.#targetStateHash) {
       this.#clearHashSyncTimeout();
       this.#targetStateHash = null;
@@ -572,14 +567,12 @@ export default class NetworkManager {
     }
 
     if (localHash === this.#targetStateHash) {
-      // Hashes match - we're synced
       this.#lastVerifiedHash = localHash;
       this.#clearHashSyncTimeout();
       this.#targetStateHash = null;
       return;
     }
 
-    // Hashes don't match - start forwarding timeout if not already running
     if (!this.#hashSyncTimeoutId) {
       debugLog(
         "State hash mismatch, waiting for MessageBus updates.",
@@ -609,12 +602,10 @@ export default class NetworkManager {
       return;
     }
 
-    // Check one more time if we've synced
     const doc = this.#getDoc();
     if (doc) {
       const localHash = await computeStateHash(doc);
       if (localHash === this.#targetStateHash) {
-        // We synced in time
         this.#targetStateHash = null;
         return;
       }
@@ -625,12 +616,10 @@ export default class NetworkManager {
       );
     }
 
-    // Still mismatched after timeout - trigger full resync
     this.#targetStateHash = null;
     this.#onResync?.();
   }
 
-  // Called when a remote message is applied to re-verify hash
   async notifyRemoteUpdateApplied() {
     if (this.#targetStateHash && this.#getDoc) {
       await this.#verifyStateHash(this.#getDoc);

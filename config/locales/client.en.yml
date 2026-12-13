@@ -1,18 +1,19 @@
 en:
   js:
     shared_edits:
-      enable_shared_edits: "Enable Shared Edits"
-      disable_shared_edits: "Disable Shared Edits"
+      enable_shared_edits: "Enable shared edits"
+      disable_shared_edits: "Disable shared edits"
       edit: "Edit"
-      button_title: "Edit Post Collaboratively"
+      button_title: "Edit post collaboratively"
       composer_title: "Post is being edited collaboratively"
       done: "Done"
+      discard_blocked_changes: "Your changes since the blocked word haven't been saved. Do you want to discard them?"
       errors:
         rich_mode_failed: "Shared edits couldn't load the rich editor collaboration plugins. The composer has been closed; please try again or switch to markdown mode."
         invalid_update: "Shared edits couldn't apply the latest update. Please refresh and try again."
         blank_state_rejected: "Shared edits stopped because the server detected a change that would wipe the post. Please reopen the composer to resync."
-        document_replaced: "The shared document was replaced on the server. Unsaved changes from the previous document could not be applied."
+        document_replaced: "The shared document was replaced on the server. Unsaved changes from the previous document couldn't be applied."
         recovery_not_needed: "Recovery is only needed when shared edit state is unhealthy."
-        commit_failed: "Shared edits could not be committed for this post."
-        disable_failed: "Shared edits could not be disabled because pending changes could not be committed."
-        reset_failed: "Shared edit history could not be reset because pending changes could not be committed."
+        commit_failed: "Shared edits couldn't be committed for this post."
+        disable_failed: "Shared edits couldn't be disabled because pending changes couldn't be committed."
+        reset_failed: "Shared edit history couldn't be reset because pending changes couldn't be committed."

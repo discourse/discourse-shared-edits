@@ -11,43 +11,19 @@ module DiscourseSharedEdits
     MAX_CURSOR_POSITION_BYTES = 2.kilobytes
     CURSOR_DIRECTIONS = %w[forward backward none].freeze
 
-    class StateCorruptionError < StandardError
-      attr_reader :post_id, :version, :recovery_attempted
-
-      def initialize(message, post_id: nil, version: nil, recovery_attempted: false)
-        @post_id = post_id
-        @version = version
-        @recovery_attempted = recovery_attempted
-        super(message)
-      end
-    end
-
-    class UnexpectedBlankStateError < StandardError
-      attr_reader :post_id
-
-      def initialize(message, post_id:)
-        @post_id = post_id
-        super(message)
-      end
-    end
-
-    class InvalidUpdateError < StandardError
-      attr_reader :post_id
-
-      def initialize(message, post_id:)
-        @post_id = post_id
-        super(message)
-      end
-    end
+    StateCorruptionError = Class.new(StandardError)
+    UnexpectedBlankStateError = Class.new(StandardError)
+    InvalidUpdateError = Class.new(StandardError)
+    BlockedWordsError = Class.new(StandardError)
+    SharedEditsNotInitializedError = Class.new(StandardError)
 
     class PostLengthExceededError < StandardError
-      attr_reader :post_id, :current_length, :max_length
+      attr_reader :current_length, :max_length
 
-      def initialize(message, post_id:, current_length:, max_length:)
-        @post_id = post_id
+      def initialize(current_length:, max_length:)
         @current_length = current_length
         @max_length = max_length
-        super(message)
+        super("Post length #{current_length} exceeds maximum allowed #{max_length}")
       end
     end
 
@@ -61,20 +37,10 @@ module DiscourseSharedEdits
     end
 
     class StateDivergedError < StandardError
-      attr_reader :post_id, :missing_update
+      attr_reader :missing_update
 
-      def initialize(message, post_id:, missing_update:)
-        @post_id = post_id
+      def initialize(message, missing_update:)
         @missing_update = missing_update
-        super(message)
-      end
-    end
-
-    class SharedEditsNotInitializedError < StandardError
-      attr_reader :post_id
-
-      def initialize(message, post_id:)
-        @post_id = post_id
         super(message)
       end
     end
@@ -102,19 +68,7 @@ module DiscourseSharedEdits
       end
 
       def validate_update(update_b64)
-        return { valid: false, error: "Update is nil" } if update_b64.nil?
-        return { valid: false, error: "Update is empty" } if update_b64.empty?
-
-        begin
-          decoded = Base64.strict_decode64(update_b64)
-          return { valid: false, error: "Decoded update is empty" } if decoded.empty?
-          if decoded.bytesize > MAX_UPDATE_BYTES
-            return { valid: false, error: "Update payload too large (#{decoded.bytesize} bytes)" }
-          end
-          { valid: true, error: nil }
-        rescue ArgumentError => e
-          { valid: false, error: "Invalid base64: #{e.message}" }
-        end
+        validate_payload(update_b64, "Update", MAX_UPDATE_BYTES)
       end
 
       def should_snapshot?(state_b64)
@@ -130,19 +84,7 @@ module DiscourseSharedEdits
       end
 
       def validate_awareness(awareness_b64)
-        return { valid: false, error: "Awareness is nil" } if awareness_b64.nil?
-        return { valid: false, error: "Awareness is empty" } if awareness_b64.empty?
-
-        begin
-          decoded = Base64.strict_decode64(awareness_b64)
-          return { valid: false, error: "Decoded awareness is empty" } if decoded.empty?
-          if decoded.bytesize > SharedEditRevision::MAX_AWARENESS_BYTES
-            return { valid: false, error: "Awareness payload too large" }
-          end
-          { valid: true, error: nil }
-        rescue ArgumentError => e
-          { valid: false, error: "Invalid base64: #{e.message}" }
-        end
+        validate_payload(awareness_b64, "Awareness", SharedEditRevision::MAX_AWARENESS_BYTES)
       end
 
       def validate_cursor(cursor)
@@ -169,19 +111,7 @@ module DiscourseSharedEdits
       end
 
       def validate_state_vector(state_vector_b64)
-        return { valid: false, error: "State vector is nil" } if state_vector_b64.nil?
-        return { valid: false, error: "State vector is empty" } if state_vector_b64.empty?
-
-        begin
-          decoded = Base64.strict_decode64(state_vector_b64)
-          return { valid: false, error: "Decoded state vector is empty" } if decoded.empty?
-          if decoded.bytesize > MAX_STATE_VECTOR_BYTES
-            return { valid: false, error: "State vector payload too large" }
-          end
-          { valid: true, error: nil }
-        rescue ArgumentError => e
-          { valid: false, error: "Invalid base64: #{e.message}" }
-        end
+        validate_payload(state_vector_b64, "State vector", MAX_STATE_VECTOR_BYTES)
       end
 
       def validate_client_id(client_id)
@@ -250,12 +180,7 @@ module DiscourseSharedEdits
             report[:current_text] = validation[:text]
             report[:text_length] = validation[:text]&.length
 
-            state_bytes =
-              begin
-                Base64.decode64(latest.raw).bytesize
-              rescue StandardError
-                0
-              end
+            state_bytes = Base64.decode64(latest.raw).bytesize
             text_bytes = [validation[:text].to_s.bytesize, 1].max
 
             report[:state_size_bytes] = state_bytes
@@ -285,136 +210,41 @@ module DiscourseSharedEdits
         post = Post.find_by(id: post_id)
         return { success: false, message: "Post not found" } if post.nil?
 
-        unless skip_rate_limit
-          rate_limit_result = check_recovery_rate_limit(post_id)
-          unless rate_limit_result[:allowed]
-            Rails.logger.warn(
-              "[SharedEdits] Recovery rate limited for post #{post_id}: #{rate_limit_result[:message]}",
-            )
-            return { success: false, message: rate_limit_result[:message] }
-          end
+        if !skip_rate_limit && (rate_limited = rate_limit_recovery(post_id))
+          return rate_limited
         end
 
-        unless force
-          health = health_check(post_id)
-          if health[:healthy]
-            return { success: false, message: "State is healthy, use force: true to override" }
-          end
+        if !force && health_check(post_id)[:healthy]
+          return { success: false, message: "State is healthy, use force: true to override" }
         end
 
-        SharedEditRevision.with_commit_lock(post_id) do
-          SharedEditRevision.transaction do
-            Post.where(id: post_id).lock.pick(:id)
-            next_version = (SharedEditRevision.where(post_id: post_id).maximum(:version) || 0) + 1
-
-            initial_state = DiscourseSharedEdits::Yjs.state_from_text(post.raw)
-
-            revision =
-              SharedEditRevision.create!(
-                post_id: post_id,
-                client_id: "recovery",
-                user_id: Discourse.system_user.id,
-                version: next_version,
-                revision: "",
-                raw: initial_state[:state],
-                document_id: SecureRandom.uuid,
-                post_revision_id: SharedEditRevision.last_revision_id_for_post(post),
-              )
-
-            validation = validate_state(revision.raw)
-            unless validation[:valid]
-              raise StateCorruptionError.new(
-                      "Recovery failed: new state is also invalid",
-                      post_id: post_id,
-                      recovery_attempted: true,
-                    )
-            end
-
-            Rails.logger.info("[SharedEdits] Recovered state for post #{post_id} from post.raw")
-
-            {
-              success: true,
-              message: "State recovered from post.raw",
-              new_version: revision.version,
-            }
-          end
-        end
-      rescue ActiveRecord::RecordInvalid => e
-        { success: false, message: "Database error: #{e.message}" }
-      rescue StateCorruptionError => e
-        { success: false, message: e.message }
+        create_recovery_revision(
+          post_id,
+          post.raw,
+          source: "post.raw",
+          post_revision_id: SharedEditRevision.last_revision_id_for_post(post),
+        )
       end
 
       def recover_from_text(post_id, text)
-        post = Post.find_by(id: post_id)
-        return { success: false, message: "Post not found" } if post.nil?
+        return { success: false, message: "Post not found" } if !Post.exists?(post_id)
 
-        max_length = SiteSetting.max_post_length
-        if text.length > max_length
-          return { success: false, message: "Text exceeds maximum length" }
+        ensure_allowed_text!(text)
+
+        if (rate_limited = rate_limit_recovery(post_id))
+          return rate_limited
         end
 
-        rate_limit_result = check_recovery_rate_limit(post_id)
-        unless rate_limit_result[:allowed]
-          Rails.logger.warn(
-            "[SharedEdits] Recovery rate limited for post #{post_id}: #{rate_limit_result[:message]}",
-          )
-          return { success: false, message: rate_limit_result[:message] }
-        end
-
-        SharedEditRevision.with_commit_lock(post_id) do
-          SharedEditRevision.transaction do
-            Post.where(id: post_id).lock.pick(:id)
-            next_version = (SharedEditRevision.where(post_id: post_id).maximum(:version) || 0) + 1
-
-            initial_state = DiscourseSharedEdits::Yjs.state_from_text(text)
-
-            revision =
-              SharedEditRevision.create!(
-                post_id: post_id,
-                client_id: "recovery",
-                user_id: Discourse.system_user.id,
-                version: next_version,
-                revision: "",
-                raw: initial_state[:state],
-                document_id: SecureRandom.uuid,
-                post_revision_id: nil,
-              )
-
-            validation = validate_state(revision.raw)
-            unless validation[:valid]
-              raise StateCorruptionError.new(
-                      "Recovery failed: generated state is invalid",
-                      post_id: post_id,
-                      recovery_attempted: true,
-                    )
-            end
-
-            Rails.logger.info("[SharedEdits] Recovered state for post #{post_id} from client text")
-
-            {
-              success: true,
-              message: "State recovered from client text",
-              new_version: revision.version,
-            }
-          end
-        end
-      rescue ActiveRecord::RecordInvalid => e
-        { success: false, message: "Database error: #{e.message}" }
-      rescue StateCorruptionError => e
-        { success: false, message: e.message }
+        create_recovery_revision(post_id, text, source: "client text")
       end
 
       def safe_apply_update(post_id, current_state, update, allow_blank_state: false)
         update_validation = validate_update(update)
-        unless update_validation[:valid]
+        if !update_validation[:valid]
           Rails.logger.warn(
             "[SharedEdits] Invalid update for post #{post_id}: #{update_validation[:error]}",
           )
-          raise InvalidUpdateError.new(
-                  "Invalid update: #{update_validation[:error]}",
-                  post_id: post_id,
-                )
+          raise InvalidUpdateError, "Invalid update: #{update_validation[:error]}"
         end
 
         previous_text =
@@ -427,39 +257,106 @@ module DiscourseSharedEdits
         result = DiscourseSharedEdits::Yjs.apply_update(current_state, update)
 
         state_validation = validate_state(result[:state])
-        unless state_validation[:valid]
+        if !state_validation[:valid]
           Rails.logger.error(
             "[SharedEdits] State corruption after update for post #{post_id}: #{state_validation[:error]}",
           )
-          raise StateCorruptionError.new(
-                  "State corrupted after update: #{state_validation[:error]}",
-                  post_id: post_id,
-                )
+          raise StateCorruptionError, "State corrupted after update: #{state_validation[:error]}"
         end
 
-        text_length = result[:text]&.length || 0
-        max_length = SiteSetting.max_post_length
-        previous_length = previous_text&.length || 0
-        if text_length > max_length && text_length > previous_length
-          raise PostLengthExceededError.new(
-                  "Post length #{text_length} exceeds maximum allowed #{max_length}",
-                  post_id: post_id,
-                  current_length: text_length,
-                  max_length: max_length,
-                )
-        end
+        ensure_allowed_text!(
+          result[:text],
+          previous_text: previous_text,
+          rich_text: result[:rich_text],
+        )
 
         if result[:text].blank? && previous_text.present? && !allow_blank_state
-          raise UnexpectedBlankStateError.new(
-                  "Blank update rejected because allow_blank_state flag not provided",
-                  post_id: post_id,
-                )
+          raise UnexpectedBlankStateError,
+                "Blank update rejected because allow_blank_state flag not provided"
         end
 
         result
       end
 
       private
+
+      def validate_payload(payload_b64, label, max_bytes)
+        return { valid: false, error: "#{label} is nil" } if payload_b64.nil?
+        return { valid: false, error: "#{label} is empty" } if payload_b64.empty?
+
+        decoded = Base64.strict_decode64(payload_b64)
+        return { valid: false, error: "Decoded #{label.downcase} is empty" } if decoded.empty?
+        if decoded.bytesize > max_bytes
+          return { valid: false, error: "#{label} payload too large (#{decoded.bytesize} bytes)" }
+        end
+
+        { valid: true, error: nil }
+      rescue ArgumentError => e
+        { valid: false, error: "Invalid base64: #{e.message}" }
+      end
+
+      def ensure_allowed_text!(text, previous_text: nil, rich_text: nil)
+        length = text.to_s.length
+        max_length = SiteSetting.max_post_length
+        if length > max_length && length > previous_text.to_s.length
+          raise PostLengthExceededError.new(current_length: length, max_length: max_length)
+        end
+
+        words =
+          WordWatcher.new(TextCleaner.normalize_whitespaces("#{text}\n#{rich_text}")).should_block?
+        return if words.blank?
+
+        raise BlockedWordsError,
+              I18n.t(
+                "shared_edits.errors.blocked_words",
+                count: words.size,
+                words: words.join(", "),
+              )
+      end
+
+      def rate_limit_recovery(post_id)
+        result = check_recovery_rate_limit(post_id)
+        return if result[:allowed]
+
+        Rails.logger.warn(
+          "[SharedEdits] Recovery rate limited for post #{post_id}: #{result[:message]}",
+        )
+        { success: false, message: result[:message] }
+      end
+
+      def create_recovery_revision(post_id, text, source:, post_revision_id: nil)
+        SharedEditRevision.with_commit_lock(post_id) do
+          SharedEditRevision.transaction do
+            Post.where(id: post_id).lock.pick(:id)
+            next_version = (SharedEditRevision.where(post_id: post_id).maximum(:version) || 0) + 1
+
+            revision =
+              SharedEditRevision.create!(
+                post_id: post_id,
+                client_id: "recovery",
+                user_id: Discourse.system_user.id,
+                version: next_version,
+                revision: "",
+                raw: DiscourseSharedEdits::Yjs.state_from_text(text)[:state],
+                document_id: SecureRandom.uuid,
+                post_revision_id: post_revision_id,
+              )
+
+            if !validate_state(revision.raw)[:valid]
+              raise StateCorruptionError, "Recovery failed: new state is invalid"
+            end
+
+            Rails.logger.info("[SharedEdits] Recovered state for post #{post_id} from #{source}")
+            {
+              success: true,
+              message: "State recovered from #{source}",
+              new_version: revision.version,
+            }
+          end
+        end
+      rescue ActiveRecord::RecordInvalid, StateCorruptionError => e
+        { success: false, message: e.message }
+      end
 
       def check_recovery_rate_limit(post_id)
         cooldown_key = "shared_edits_recovery_cooldown_#{post_id}"

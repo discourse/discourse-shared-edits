@@ -9,14 +9,11 @@ module DiscourseSharedEdits
 
     private
 
-    def validate_client_id(post:, client_id:)
+    def validate_client_id(client_id:)
       validation = StateValidator.validate_client_id(client_id)
       return if validation[:valid]
 
-      raise StateValidator::InvalidUpdateError.new(
-              "Invalid client_id: #{validation[:error]}",
-              post_id: post.id,
-            )
+      raise StateValidator::InvalidUpdateError, "Invalid client_id: #{validation[:error]}"
     end
 
     def apply_revision(post:, current_user:, client_id:, update:)

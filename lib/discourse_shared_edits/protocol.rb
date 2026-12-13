@@ -8,6 +8,7 @@ module DiscourseSharedEdits
 
     module Errors
       BLANK_STATE_REJECTED = "blank_state_rejected"
+      BLOCKED_WORDS = "blocked_words"
       COMMIT_FAILED = "commit_failed"
       DISABLE_FAILED = "disable_failed"
       INVALID_UPDATE = "invalid_update"
