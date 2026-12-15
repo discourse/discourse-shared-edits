@@ -24,3 +24,4 @@ pt_BR:
     shared_edits_enabled: Ative edições colaborativas e compartilhadas nas postagens designadas.
     shared_edits_editor_mode: "Modo de edição para edições compartilhadas: o modo Markdown usa texto simples, enquanto o modo Rich usa o editor de texto avançado ProseMirror."
     shared_edits_commit_delay_seconds: "Segundos a aguardar antes de fazer commit das edições colaborativas da postagem. Valores menores resultam em commits mais frequentes, mas podem aumentar a sobrecarga do servidor."
+    shared_edits_toggle_allowed_groups: "Grupos com permissão para ativar ou desativar edições compartilhadas em postagens."

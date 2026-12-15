@@ -24,3 +24,4 @@ es:
     shared_edits_enabled: Habilitar la edición compartida y colaborativa en las publicaciones designadas.
     shared_edits_editor_mode: "Modo de edición para ediciones compartidas: Markdown utiliza texto sin formato, mientras que Rich utiliza el editor de texto enriquecido ProseMirror."
     shared_edits_commit_delay_seconds: "Segundos de espera antes de confirmar las ediciones colaborativas de la publicación. Los valores más bajos permiten guardar con mayor frecuencia, pero pueden aumentar la carga del servidor."
+    shared_edits_toggle_allowed_groups: "Grupos que pueden activar o desactivar la edición compartida en las publicaciones."

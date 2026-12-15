@@ -17,6 +17,7 @@ pt_BR:
         rich_mode_failed: "As edições compartilhadas não conseguiram carregar os plugins de colaboração do editor avançado. O editor foi fechado. Tente novamente ou mude para o modo Markdown."
         invalid_update: "As edições compartilhadas não puderam aplicar a atualização mais recente. Atualize a página e tente novamente."
         blank_state_rejected: "As edições compartilhadas foram interrompidas porque o servidor detectou uma alteração que apagaria a postagem. Reabra o compositor para ressincronizar."
+        document_replaced: "O documento compartilhado foi substituído no servidor. Não foi possível aplicar as alterações não salvas do documento anterior."
         recovery_not_needed: "A recuperação só é necessária quando o estado de edição compartilhada não estiver íntegro."
         commit_failed: "Não foi possível fazer commit das edições compartilhadas desta postagem."
         disable_failed: "Não foi possível desativar as edições compartilhadas porque não foi possível fazer commit das alterações pendentes."
