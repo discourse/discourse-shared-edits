@@ -143,19 +143,3 @@ export function transformSelection(selection, delta) {
 
   return { ...selection, start, end };
 }
-
-// User colors for cursor display
-
-export const USER_COLORS = [
-  { color: "#3b82f6", colorLight: "#dbeafe" }, // blue
-  { color: "#22c55e", colorLight: "#dcfce7" }, // green
-  { color: "#f59e0b", colorLight: "#fef3c7" }, // amber
-  { color: "#ef4444", colorLight: "#fee2e2" }, // red
-  { color: "#8b5cf6", colorLight: "#ede9fe" }, // violet
-  { color: "#ec4899", colorLight: "#fce7f3" }, // pink
-  { color: "#06b6d4", colorLight: "#cffafe" }, // cyan
-];
-
-export function getUserColorForId(userId) {
-  return USER_COLORS[(userId || 0) % USER_COLORS.length];
-}

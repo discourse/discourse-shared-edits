@@ -7,7 +7,7 @@ import { service } from "@ember/service";
 import loadScript from "discourse/lib/load-script";
 import { YJS_DIST_URL, YJS_PROSEMIRROR_URL } from "./bundle-paths";
 import { debugError } from "./debug";
-import { base64ToUint8Array, getUserColorForId } from "./encoding-utils";
+import { base64ToUint8Array } from "./encoding-utils";
 
 // Yjs loading promises (module-level for singleton behavior)
 let yjsPromise;
@@ -292,11 +292,8 @@ export default class YjsDocument {
     this.text = this.doc.getText("post");
     this.awareness = new Awareness(this.doc);
 
-    const userColors = getUserColorForId(this.currentUser?.id || 0);
     this.awareness.setLocalStateField("user", {
       name: this.currentUser?.username || "Anonymous",
-      color: userColors.color,
-      colorLight: userColors.colorLight,
     });
 
     const initialUpdate = base64ToUint8Array(state);

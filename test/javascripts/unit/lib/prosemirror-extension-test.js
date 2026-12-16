@@ -103,6 +103,29 @@ module("Unit | Lib | shared-edits | prosemirror-extension", function (hooks) {
     );
   });
 
+  test("colors remote cursors locally instead of trusting the peer's color", async function (assert) {
+    const cursorPlugin = sinon.stub().returns({ name: "cursor" });
+    window.SharedEditsYjs.yCursorPlugin = cursorPlugin;
+
+    startConfiguration(() => Promise.resolve());
+    await Promise.resolve();
+    await Promise.resolve();
+
+    const { cursorBuilder, selectionBuilder } = cursorPlugin.firstCall.args[1];
+    const peer = { name: "peer", color: "red; background: url(//evil)" };
+    const cursor = cursorBuilder(peer, 3);
+
+    assert.strictEqual(
+      cursor.style.borderColor,
+      "var(--shared-edit-color-4)",
+      "the cursor color comes from the client id"
+    );
+    assert.false(
+      selectionBuilder(peer, 3).style.includes("evil"),
+      "the peer's color never reaches the selection style"
+    );
+  });
+
   test("restores editing when a pending binding is superseded", async function (assert) {
     const loading = deferred();
     startConfiguration(() => loading.promise);

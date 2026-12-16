@@ -7,20 +7,30 @@ import {
   setConvertToMarkdown,
   setProsemirrorViewGetter,
 } from "../services/shared-edit-manager";
+import { cursorColor } from "./cursor-overlay";
 import { debugError } from "./shared-edits/debug";
 
 let sharedEditYjsState = null;
 let stateIdCounter = 0;
 
+function buildSelection(user, clientId) {
+  return {
+    style: `background-color: color-mix(in srgb, ${cursorColor(clientId)} 25%, transparent)`,
+    class: "ProseMirror-yjs-selection",
+  };
+}
+
 function createCursorBuilder(editorContainer) {
-  return (user) => {
+  return (user, clientId) => {
+    const color = cursorColor(clientId);
     const cursor = document.createElement("span");
-    cursor.classList.add("ProseMirror-yjs-cursor");
-    cursor.style.borderColor = user.color;
+    cursor.className = "shared-edits-cursor --inline";
+    cursor.style.borderColor = color;
 
     const label = document.createElement("div");
+    label.className = "shared-edits-cursor__label";
     label.textContent = user.name;
-    label.style.backgroundColor = user.color;
+    label.style.backgroundColor = color;
     cursor.appendChild(label);
 
     requestAnimationFrame(() => {
@@ -32,7 +42,7 @@ function createCursorBuilder(editorContainer) {
       const containerRect = editorContainer?.getBoundingClientRect();
 
       if (containerRect && cursorRect.top - containerRect.top < 20) {
-        label.classList.add("ProseMirror-yjs-cursor__label--below");
+        label.classList.add("--below");
       }
     });
 
@@ -198,6 +208,7 @@ const sharedEditsProsemirrorExtension = {
                 const cursorBuilder = createCursorBuilder(view.dom);
                 cursorPlugin = SharedEditsYjs.yCursorPlugin(awareness, {
                   cursorBuilder,
+                  selectionBuilder: buildSelection,
                 });
                 undoPlugin = SharedEditsYjs.yUndoPlugin();
               } catch (e) {

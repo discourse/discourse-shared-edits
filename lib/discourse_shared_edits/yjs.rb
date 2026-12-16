@@ -91,6 +91,7 @@ module DiscourseSharedEdits
           }
 
           const TEXT_KEY = "post";
+          const RICH_TEXT_KEY = "prosemirror";
 
           function createDocWithText(text) {
             const doc = new YRef.Doc();
@@ -112,6 +113,21 @@ module DiscourseSharedEdits
 
           function getDocText(doc) {
             return doc.getText(TEXT_KEY).toString();
+          }
+
+          function getDocRichText(doc) {
+            const parts = [];
+            const collect = (node) => {
+              if (node instanceof YRef.XmlText) {
+                node.toDelta().forEach((op) => typeof op.insert === "string" && parts.push(op.insert));
+              } else if (node instanceof YRef.XmlElement) {
+                parts.push("\\n");
+                node.toArray().forEach(collect);
+                parts.push("\\n");
+              }
+            };
+            doc.getXmlFragment(RICH_TEXT_KEY).toArray().forEach(collect);
+            return parts.join("");
           }
 
           function applyDiffToYText(yText, current, desired) {
@@ -152,7 +168,7 @@ module DiscourseSharedEdits
             if (update && update.length) {
               YRef.applyUpdate(doc, new Uint8Array(update));
             }
-            return { state: encodeDocState(doc), text: getDocText(doc) };
+            return { state: encodeDocState(doc), text: getDocText(doc), richText: getDocRichText(doc) };
           }
 
           function stateFromText(text) {
@@ -214,7 +230,7 @@ module DiscourseSharedEdits
       def apply_update(state_b64, update_b64)
         with_secure_random do
           result = context.call("applyUpdateToState", decode(state_b64), decode(update_b64))
-          { state: encode(result["state"]), text: result["text"] }
+          { state: encode(result["state"]), text: result["text"], rich_text: result["richText"] }
         end
       end
 

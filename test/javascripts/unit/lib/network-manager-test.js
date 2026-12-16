@@ -5,6 +5,14 @@ import NetworkManager from "discourse/plugins/discourse-shared-edits/discourse/l
 import { SHARED_EDITS_ERRORS } from "discourse/plugins/discourse-shared-edits/discourse/lib/shared-edits/protocol";
 import { ensureYjsLoaded } from "discourse/plugins/discourse-shared-edits/discourse/lib/shared-edits/yjs-document";
 
+const HTTP_CONFLICT = 409;
+const HTTP_UNPROCESSABLE_ENTITY = 422;
+const BLOCKED_WORDS_MESSAGE = "Not allowed: forbidden";
+
+function rejection(status, error) {
+  return Promise.reject({ jqXHR: { responseJSON: { error }, status } });
+}
+
 function deferred() {
   let resolve;
   let reject;
@@ -30,12 +38,10 @@ module("Unit | Lib | shared-edits | network-manager", function (hooks) {
     const request = (url, options) => {
       requests.push({ options, url });
       if (requests.length === 1) {
-        return Promise.reject({
-          jqXHR: {
-            responseJSON: { error: SHARED_EDITS_ERRORS.NEEDS_RECOVERY_TEXT },
-            status: 409,
-          },
-        });
+        return rejection(
+          HTTP_CONFLICT,
+          SHARED_EDITS_ERRORS.NEEDS_RECOVERY_TEXT
+        );
       }
       return Promise.resolve(
         requests.length === 2 ? { success: "OK" } : recoveredState
@@ -196,6 +202,81 @@ module("Unit | Lib | shared-edits | network-manager", function (hooks) {
     assert.deepEqual(manager.pendingUpdates, [], "the sent queue is empty");
     serverDoc.destroy();
     clientDoc.destroy();
+    manager.teardown();
+  });
+
+  test("keeps blocked updates pending as one merged update without resyncing", async function (assert) {
+    const Y = await ensureYjsLoaded();
+    const clientDoc = new Y.Doc();
+    const clientText = clientDoc.getText("post");
+    const createUpdate = (value) => {
+      const stateVector = Y.encodeStateVector(clientDoc);
+      clientText.insert(clientText.length, value);
+      return Y.encodeStateAsUpdate(clientDoc, stateVector);
+    };
+    let resyncs = 0;
+    const manager = new NetworkManager(this.owner, {
+      onResync: () => resyncs++,
+      request: () =>
+        rejection(HTTP_UNPROCESSABLE_ENTITY, SHARED_EDITS_ERRORS.BLOCKED_WORDS),
+    });
+    const options = { getClientId: () => "client-1" };
+
+    for (const value of ["A", "B", "C", "D", "E"]) {
+      manager.pendingUpdates.push(createUpdate(value));
+      await assert.rejects(
+        manager.sendUpdates(1, options),
+        (error) =>
+          error.jqXHR.responseJSON.error === SHARED_EDITS_ERRORS.BLOCKED_WORDS,
+        "the rejection reaches the caller"
+      );
+    }
+
+    const serverDoc = new Y.Doc();
+    Y.applyUpdate(serverDoc, manager.pendingUpdates[0]);
+
+    assert.strictEqual(resyncs, 0, "a blocked update never triggers a resync");
+    assert.strictEqual(
+      manager.pendingUpdates.length,
+      1,
+      "rejected updates are kept as one merged update"
+    );
+    assert.strictEqual(
+      serverDoc.getText("post").toString(),
+      "ABCDE",
+      "no rejected operation is dropped"
+    );
+    serverDoc.destroy();
+    clientDoc.destroy();
+    manager.teardown();
+  });
+
+  test("surfaces blocked words from client text recovery", async function (assert) {
+    let requests = 0;
+    const manager = new NetworkManager(this.owner, {
+      getRecoveryText: () => "forbidden",
+      request: () => {
+        requests++;
+        return requests === 1
+          ? rejection(HTTP_CONFLICT, SHARED_EDITS_ERRORS.NEEDS_RECOVERY_TEXT)
+          : Promise.reject({
+              jqXHR: {
+                responseJSON: {
+                  error: SHARED_EDITS_ERRORS.BLOCKED_WORDS,
+                  message: BLOCKED_WORDS_MESSAGE,
+                },
+                status: HTTP_UNPROCESSABLE_ENTITY,
+              },
+            });
+      },
+    });
+    manager.pendingUpdates.push(new Uint8Array([1]));
+
+    await assert.rejects(
+      manager.sendUpdates(1, { getClientId: () => "client-1" }),
+      (error) => error.jqXHR.responseJSON.message === BLOCKED_WORDS_MESSAGE,
+      "the blocked words rejection reaches the caller"
+    );
     manager.teardown();
   });
 });

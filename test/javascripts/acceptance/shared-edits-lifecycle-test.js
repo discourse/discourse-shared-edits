@@ -143,7 +143,7 @@ acceptance("Discourse Shared Edits | Lifecycle", function (needs) {
       "shared edits use an isolated non-persisted draft key"
     );
 
-    manager.resetForTests();
+    manager.discard();
     composer.model.setProperties({
       composeState: "draft",
       disableDrafts: false,
@@ -184,7 +184,7 @@ acceptance("Discourse Shared Edits | Lifecycle", function (needs) {
 
     const manager = await waitForSharedEditManager(this.container);
     const composer = this.container.lookup("service:composer");
-    manager.resetForTests();
+    manager.discard();
     draftDeletes.length = 0;
     composer.model.setProperties({
       action: "reply",

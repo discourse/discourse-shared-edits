@@ -14,6 +14,7 @@
  * - commit(): Flush updates and close editing session
  * - syncFromComposerValue(value): Sync composer changes to Yjs
  */
+import { tracked } from "@glimmer/tracking";
 import Service, { service } from "@ember/service";
 import { popupAjaxError } from "discourse/lib/ajax-error";
 import { i18n } from "discourse-i18n";
@@ -42,7 +43,6 @@ import YjsDocument, {
   triggerYjsLoad,
 } from "../lib/shared-edits/yjs-document";
 
-// Re-export for external consumers (initializers, prosemirror extension)
 export {
   capturePM,
   clearPM,
@@ -57,6 +57,7 @@ export {
 };
 
 const TEXTAREA_SELECTOR = "#reply-control textarea.d-editor-input";
+const SHARED_EDIT_ACTION = "sharedEdit";
 // Exposed through `sessionState` for lifecycle observability in tests/debugging.
 const SESSION_STATE = Object.freeze({
   IDLE: "idle",
@@ -68,23 +69,22 @@ const SESSION_STATE = Object.freeze({
 const INVALID_UPDATE_ALERT_COOLDOWN_MS = 3000;
 
 export default class SharedEditManager extends Service {
+  @service a11y;
   @service composer;
   @service dialog;
   @service messageBus;
   @service siteSettings;
 
-  // State
+  @tracked blockedWordsMessage = null;
+
   currentPostId = null;
   suppressComposerChange = false;
   pendingComposerReply = null;
 
-  // Helper instances
   #yjsDocument = null;
   #networkManager = null;
   #markdownSync = null;
   #richModeSync = null;
-
-  // Internal state
   #composerReady = false;
   #composerObserverAttached = false;
   #richModeFailed = false;
@@ -93,13 +93,11 @@ export default class SharedEditManager extends Service {
   #discardingReplacedDocument = false;
   #lastInvalidUpdateAlertAt = 0;
 
-  // Event handlers
   #handleDocUpdate = (update, origin) => {
     if (this.#sessionState === SESSION_STATE.RESYNCING) {
       return;
     }
 
-    // Skip remote updates (already applied, don't need to send back)
     if (origin === "remote" || origin === SHARED_EDITS_MESSAGE_ACTIONS.RESYNC) {
       return;
     }
@@ -125,7 +123,6 @@ export default class SharedEditManager extends Service {
       return;
     }
 
-    // Disable spellcheck during remote updates
     if (transaction?.origin?.type === "remote") {
       this.#markdownSync.temporarilyDisableSpellcheck();
     }
@@ -148,14 +145,7 @@ export default class SharedEditManager extends Service {
       transaction,
       this.#yjsDocument?.text,
       this.#yjsDocument?.doc,
-      (fn) => {
-        this.suppressComposerChange = true;
-        try {
-          fn();
-        } finally {
-          this.suppressComposerChange = false;
-        }
-      }
+      this.#withComposerChangeSuppressed
     );
   };
 
@@ -173,7 +163,6 @@ export default class SharedEditManager extends Service {
         return;
       }
 
-      // Guard against null/undefined changes object
       if (!changes || typeof changes !== "object") {
         return;
       }
@@ -193,9 +182,7 @@ export default class SharedEditManager extends Service {
           this.#networkManager?.queueAwarenessUpdate(update);
         }
       }
-    } catch {
-      // Silently ignore errors during teardown/cleanup
-    }
+    } catch {}
   };
 
   #handleRemoteMessage = (message) => {
@@ -203,7 +190,6 @@ export default class SharedEditManager extends Service {
       return;
     }
 
-    // Handle awareness updates in rich mode
     if (this.isRichMode && message.awarenessBinary && this.#richModeSync) {
       this.#richModeSync.applyAwarenessUpdate(
         this.#yjsDocument.awareness,
@@ -231,12 +217,10 @@ export default class SharedEditManager extends Service {
       );
     }
 
-    // Apply document update
     if (message.updateBinary) {
       if (this.isRichMode) {
         this.#yjsDocument.applyRemoteUpdate(message.updateBinary);
       } else {
-        // Parse cursor for markdown mode
         const cursor = this.#markdownSync?.deserializeCursorPayload(
           message.cursor
         );
@@ -249,17 +233,8 @@ export default class SharedEditManager extends Service {
         });
       }
 
-      // Notify network manager that a remote update was applied
-      // This allows it to re-verify state hash sync
       this.#networkManager?.notifyRemoteUpdateApplied();
     }
-  };
-
-  #handleSyncAnomaly = () => {
-    if (this.#isCommitting()) {
-      return;
-    }
-    this.#handleResync();
   };
 
   #handleResync = async (resyncMessage = {}) => {
@@ -267,15 +242,14 @@ export default class SharedEditManager extends Service {
       return;
     }
 
-    // Guard against concurrent/duplicate resyncs
     if (this.#sessionState === SESSION_STATE.RESYNCING) {
       return;
     }
-    this.#setSessionState(SESSION_STATE.RESYNCING);
+    this.#sessionState = SESSION_STATE.RESYNCING;
 
-    const postId = this.currentPostId || this.#postId;
+    const postId = this.#activePostId;
     if (!postId) {
-      this.#setSessionState(SESSION_STATE.IDLE);
+      this.#sessionState = SESSION_STATE.IDLE;
       return;
     }
 
@@ -302,7 +276,6 @@ export default class SharedEditManager extends Service {
       return;
     }
 
-    // Clear pending state before fetching new state
     this.#networkManager?.discardPendingUpdates();
 
     try {
@@ -318,7 +291,6 @@ export default class SharedEditManager extends Service {
           const Y = window.SharedEditsYjs?.Y || window.Y;
           if (Y && data.state) {
             const serverUpdate = base64ToUint8Array(data.state);
-            // Apply server state as update - CRDT will merge
             Y.applyUpdate(
               this.#yjsDocument.doc,
               serverUpdate,
@@ -334,28 +306,19 @@ export default class SharedEditManager extends Service {
             this.#networkManager.skipNextStateVector = true;
           }
 
-          if (this.#richModeSync && this.#yjsDocument?.xmlFragment) {
-            this.#richModeSync.syncYTextFromXmlFragment(
-              this.#yjsDocument.xmlFragment,
-              this.#yjsDocument.text,
-              this.#yjsDocument.doc,
-              { consumeMarkdown: true }
-            );
-          }
+          this.#syncYTextFromXmlFragment({ consumeMarkdown: true });
 
           this.pendingComposerReply =
             this.#yjsDocument?.getText() ?? data.raw ?? "";
-          this.#composerReady = true; // Keep ready state so editing can continue
+          this.#composerReady = true;
 
           this.#queueMissingUpdatesFromServerState(data.state);
 
-          // Re-subscribe to MessageBus with new last_id
           this.#networkManager?.subscribe(
             postId,
             this.#networkManager.messageBusLastId ?? -1
           );
         } catch (updateError) {
-          // If applying update fails, fall back to full setup
           debugError(
             "Resync: failed to apply update, falling back:",
             updateError
@@ -367,7 +330,6 @@ export default class SharedEditManager extends Service {
           await this.finalizeSubscription();
         }
       } else {
-        // Markdown mode or no existing doc - full setup
         await this.#setupDoc(data.state, data.raw);
 
         let pendingText = this.#yjsDocument?.getText() ?? data.raw ?? "";
@@ -391,27 +353,21 @@ export default class SharedEditManager extends Service {
         await this.finalizeSubscription();
       }
     } catch (e) {
-      popupAjaxError(e);
+      this.#popupError(e);
     } finally {
       if (this.#sessionState === SESSION_STATE.RESYNCING) {
-        this.#setSessionState(
-          this.currentPostId ? SESSION_STATE.ACTIVE : SESSION_STATE.IDLE
-        );
+        this.#sessionState = this.currentPostId
+          ? SESSION_STATE.ACTIVE
+          : SESSION_STATE.IDLE;
       }
     }
   };
 
   #handleRichModeError = () => {
-    // Attempt final sync before giving up
     if (this.#richModeSync && this.#yjsDocument) {
       try {
         this.#richModeSync.flushXmlSync();
-        this.#richModeSync.syncYTextFromXmlFragment(
-          this.#yjsDocument.xmlFragment,
-          this.#yjsDocument.text,
-          this.#yjsDocument.doc,
-          { consumeMarkdown: true }
-        );
+        this.#syncYTextFromXmlFragment({ consumeMarkdown: true });
       } catch (e) {
         debugError("Final sync failed during rich mode error:", e);
       }
@@ -419,10 +375,19 @@ export default class SharedEditManager extends Service {
 
     this.#richModeFailed = true;
 
-    if (this.composer?.model?.action === "sharedEdit") {
+    if (this.composer?.model?.action === SHARED_EDIT_ACTION) {
       this.composer.close();
     } else {
       this.commit();
+    }
+  };
+
+  #withComposerChangeSuppressed = (fn) => {
+    this.suppressComposerChange = true;
+    try {
+      fn();
+    } finally {
+      this.suppressComposerChange = false;
     }
   };
 
@@ -431,7 +396,6 @@ export default class SharedEditManager extends Service {
     super.willDestroy(...arguments);
   }
 
-  // Expose doc/text for external access (tests, prosemirror extension)
   get doc() {
     return this.#yjsDocument?.doc ?? null;
   }
@@ -483,8 +447,6 @@ export default class SharedEditManager extends Service {
     return this.#sessionState;
   }
 
-  // Public API
-
   async subscribe(postId, { preOpen = false } = {}) {
     let data;
     try {
@@ -501,7 +463,6 @@ export default class SharedEditManager extends Service {
         return;
       }
 
-      // Already subscribed to this post
       if (this.currentPostId === postId && this.#yjsDocument?.doc) {
         if (!preOpen) {
           await this.finalizeSubscription();
@@ -512,7 +473,7 @@ export default class SharedEditManager extends Service {
       }
 
       this.#initializeHelpers();
-      this.#setSessionState(SESSION_STATE.SUBSCRIBING);
+      this.#sessionState = SESSION_STATE.SUBSCRIBING;
       data = await this.#networkManager.fetchState(postId);
     } catch (e) {
       popupAjaxError(e);
@@ -546,7 +507,7 @@ export default class SharedEditManager extends Service {
   }
 
   async finalizeSubscription() {
-    const postId = this.currentPostId || this.#postId;
+    const postId = this.#activePostId;
     if (
       !postId ||
       !this.#yjsDocument?.doc ||
@@ -582,14 +543,7 @@ export default class SharedEditManager extends Service {
       this.#markdownSync.onSelectionEnd = () => {
         this.#markdownSync.syncTextareaAfterSelection(
           this.#yjsDocument.text,
-          (fn) => {
-            this.suppressComposerChange = true;
-            try {
-              fn();
-            } finally {
-              this.suppressComposerChange = false;
-            }
-          }
+          this.#withComposerChangeSuppressed
         );
       };
     }
@@ -599,28 +553,26 @@ export default class SharedEditManager extends Service {
       postId,
       this.#networkManager.messageBusLastId ?? -1
     );
-    this.#setSessionState(SESSION_STATE.ACTIVE);
+    this.#sessionState = SESSION_STATE.ACTIVE;
   }
 
   async commit() {
     if (this.#discardingReplacedDocument) {
       await new Promise((resolve) => requestAnimationFrame(resolve));
       this.#cleanup();
-      return;
+      return true;
     }
 
-    // Re-entrancy guard: if already committing, return the same promise
     if (this.#commitPromise) {
       return this.#commitPromise;
     }
 
-    const postId = this.currentPostId || this.#postId;
-
+    const postId = this.#activePostId;
     if (!postId) {
-      return;
+      return true;
     }
 
-    this.#setSessionState(SESSION_STATE.COMMITTING);
+    this.#sessionState = SESSION_STATE.COMMITTING;
 
     this.#commitPromise = this.#doCommit(postId);
     try {
@@ -632,23 +584,13 @@ export default class SharedEditManager extends Service {
 
   async #doCommit(postId) {
     try {
-      // Flush any debounced XML sync before flushing updates
-      if (this.isRichMode && this.#richModeSync) {
-        this.#richModeSync.flushXmlSync();
-      }
+      this.#richModeSync?.flushXmlSync();
 
-      // Sync any pending rich mode changes
-      if (this.isRichMode && this.#richModeSync && this.#yjsDocument) {
-        const didSync = this.#richModeSync.syncYTextFromXmlFragment(
-          this.#yjsDocument.xmlFragment,
-          this.#yjsDocument.text,
-          this.#yjsDocument.doc,
-          { consumeMarkdown: true }
-        );
-
-        if (didSync && this.#networkManager?.pendingUpdates.length === 0) {
-          await new Promise((resolve) => setTimeout(resolve, 10));
-        }
+      const didSync = this.#syncYTextFromXmlFragment({
+        consumeMarkdown: true,
+      });
+      if (didSync && this.#networkManager?.pendingUpdates.length === 0) {
+        await new Promise((resolve) => setTimeout(resolve, 10));
       }
 
       const flushResult = await this.#networkManager?.flushPendingUpdates(
@@ -664,21 +606,18 @@ export default class SharedEditManager extends Service {
         }
       );
 
-      // If a resync happened during flush, abort commit - the state is stale
       if (flushResult?.resynced) {
-        this.#setSessionState(SESSION_STATE.ACTIVE);
-        return;
+        this.#sessionState = SESSION_STATE.ACTIVE;
+        return false;
       }
 
-      this.#detachComposerObserver();
-      this.#networkManager?.unsubscribe(postId);
-
       await this.#networkManager?.commitEdits(postId);
-
       this.#cleanup();
+      return true;
     } catch (e) {
-      this.#setSessionState(SESSION_STATE.ACTIVE);
-      popupAjaxError(e);
+      this.#sessionState = SESSION_STATE.ACTIVE;
+      this.#popupError(e);
+      return false;
     }
   }
 
@@ -706,10 +645,7 @@ export default class SharedEditManager extends Service {
     );
   }
 
-  // Private orchestration
-
   #initializeHelpers() {
-    // Clean up any existing helpers
     this.#cleanup();
 
     this.#yjsDocument = new YjsDocument(this);
@@ -719,30 +655,20 @@ export default class SharedEditManager extends Service {
       onResync: this.#handleResync,
       getRecoveryText: () => {
         if (this.isRichMode) {
-          // Prefer live ProseMirror serialization for recovery text.
           const markdown = getMarkdownFromView({ consumeCapture: true });
           if (markdown !== null) {
             return markdown;
           }
 
-          if (
-            this.#richModeSync &&
-            this.#yjsDocument?.xmlFragment &&
-            this.#yjsDocument?.text &&
-            this.#yjsDocument?.doc
-          ) {
-            this.#richModeSync.syncYTextFromXmlFragment(
-              this.#yjsDocument.xmlFragment,
-              this.#yjsDocument.text,
-              this.#yjsDocument.doc,
-              { consumeMarkdown: true }
-            );
-          }
-
-          // Fall back to Y.Text after forcing a sync from the view/XML fragment.
+          this.#syncYTextFromXmlFragment({ consumeMarkdown: true });
           return this.#yjsDocument?.text?.toString() ?? null;
         }
-        return this.composer.model?.reply ?? null;
+
+        if (this.composer.model?.action !== SHARED_EDIT_ACTION) {
+          return null;
+        }
+
+        return this.composer.model.reply ?? null;
       },
     });
     this.#networkManager.onSendUpdates = () => this.#sendUpdates();
@@ -750,7 +676,7 @@ export default class SharedEditManager extends Service {
     if (this.isRichMode) {
       this.#richModeSync = new RichModeSync(this, {
         onError: this.#handleRichModeError,
-        onSyncAnomaly: this.#handleSyncAnomaly,
+        onSyncAnomaly: () => this.#handleResync(),
       });
     } else {
       this.#markdownSync = new MarkdownSync(this);
@@ -763,7 +689,6 @@ export default class SharedEditManager extends Service {
       onTextObserve: this.#handleTextChange,
       onRichModeFailed: () => {
         this.#richModeFailed = true;
-        // Clean up rich mode sync and create markdown sync instead
         if (this.#richModeSync) {
           this.#richModeSync.teardown(null, null);
           this.#richModeSync = null;
@@ -775,12 +700,8 @@ export default class SharedEditManager extends Service {
       undoOrigin: this,
     };
 
-    // Note: Awareness handler is registered via setupAwarenessHandler below
-    // to ensure proper cleanup (single registration point).
-
     await this.#yjsDocument.setup(state, raw, callbacks);
 
-    // Rich mode additional setup
     if (
       this.isRichMode &&
       this.#richModeSync &&
@@ -806,10 +727,11 @@ export default class SharedEditManager extends Service {
     }
   }
 
-  #syncYTextFromXmlFragment() {
+  #syncYTextFromXmlFragment(options) {
     if (
+      !this.isRichMode ||
       !this.#richModeSync ||
-      !this.#yjsDocument ||
+      !this.#yjsDocument?.xmlFragment ||
       this.isDestroying ||
       this.isDestroyed
     ) {
@@ -819,7 +741,8 @@ export default class SharedEditManager extends Service {
     return this.#richModeSync.syncYTextFromXmlFragment(
       this.#yjsDocument.xmlFragment,
       this.#yjsDocument.text,
-      this.#yjsDocument.doc
+      this.#yjsDocument.doc,
+      options
     );
   }
 
@@ -885,15 +808,11 @@ export default class SharedEditManager extends Service {
     this.#commitPromise = null;
     this.#discardingReplacedDocument = false;
     this.#lastInvalidUpdateAlertAt = 0;
+    this.blockedWordsMessage = null;
     this.suppressComposerChange = false;
   }
 
-  // Test support: force cleanup of all state without committing
-  // Use this in test teardown to prevent state leakage between tests
-  resetForTests() {
-    if (this.currentPostId) {
-      this.#networkManager?.unsubscribe(this.currentPostId);
-    }
+  discard() {
     this.#cleanup();
   }
 
@@ -902,27 +821,15 @@ export default class SharedEditManager extends Service {
       return;
     }
 
-    const postId = this.currentPostId || this.#postId;
+    const postId = this.#activePostId;
     if (!postId || !this.#yjsDocument?.doc) {
       return;
     }
 
-    // In rich mode, sync Y.Text from xmlFragment BEFORE sending updates
-    // This ensures the server gets the correct text state
-    if (
-      this.isRichMode &&
-      this.#richModeSync &&
-      this.#yjsDocument?.xmlFragment
-    ) {
-      this.#richModeSync.syncYTextFromXmlFragment(
-        this.#yjsDocument.xmlFragment,
-        this.#yjsDocument.text,
-        this.#yjsDocument.doc
-      );
-    }
+    this.#syncYTextFromXmlFragment();
 
     try {
-      await this.#networkManager?.sendUpdates(postId, {
+      const result = await this.#networkManager?.sendUpdates(postId, {
         isRichMode: this.isRichMode,
         cursorPayload: this.#markdownSync?.buildCursorPayload(
           this.#yjsDocument?.text
@@ -931,19 +838,21 @@ export default class SharedEditManager extends Service {
         allowBlankState: this.#shouldAllowBlankState(),
         getDoc: () => this.#yjsDocument?.doc,
       });
+
+      if (result?.accepted) {
+        this.blockedWordsMessage = null;
+      }
     } catch (e) {
-      if (
-        e?.jqXHR?.responseJSON?.error === SHARED_EDITS_ERRORS.INVALID_UPDATE
-      ) {
+      const { error, message } = e?.jqXHR?.responseJSON ?? {};
+      if (error === SHARED_EDITS_ERRORS.INVALID_UPDATE) {
         this.#showInvalidUpdateAlert();
+      } else if (error === SHARED_EDITS_ERRORS.BLOCKED_WORDS) {
+        this.#showBlockedWordsMessage(message);
       }
 
-      // Errors are handled in NetworkManager, but log for debugging
       debugError("Failed to send updates:", e);
     }
   }
-
-  // Composer integration
 
   #syncComposerFromDoc() {
     if (!this.composer.model || !this.#yjsDocument?.text) {
@@ -955,12 +864,9 @@ export default class SharedEditManager extends Service {
       return true;
     }
 
-    this.suppressComposerChange = true;
-    try {
-      this.composer.model.set("reply", next);
-    } finally {
-      this.suppressComposerChange = false;
-    }
+    this.#withComposerChangeSuppressed(() =>
+      this.composer.model.set("reply", next)
+    );
     return true;
   }
 
@@ -983,15 +889,11 @@ export default class SharedEditManager extends Service {
   }
 
   #onComposerChange() {
-    if (!this.composer.model) {
+    if (this.composer.model?.action !== SHARED_EDIT_ACTION) {
       return;
     }
 
     this.syncFromComposerValue(this.composer.model.reply || "");
-  }
-
-  #setSessionState(nextState) {
-    this.#sessionState = nextState;
   }
 
   #isCommitting() {
@@ -1011,13 +913,27 @@ export default class SharedEditManager extends Service {
     this.dialog.alert(i18n("shared_edits.errors.invalid_update"));
   }
 
-  #shouldAllowBlankState() {
-    const text = this.#yjsDocument?.text;
-    if (!text || typeof text.toString !== "function") {
-      return false;
+  #showBlockedWordsMessage(message) {
+    if (this.blockedWordsMessage === message) {
+      return;
     }
 
-    return text.toString().length === 0;
+    this.blockedWordsMessage = message;
+    this.a11y.announce(message, "assertive");
+  }
+
+  #popupError(error) {
+    const { error: code, message } = error?.jqXHR?.responseJSON ?? {};
+    if (code === SHARED_EDITS_ERRORS.BLOCKED_WORDS) {
+      this.#showBlockedWordsMessage(message);
+      return;
+    }
+
+    popupAjaxError(error);
+  }
+
+  #shouldAllowBlankState() {
+    return this.#yjsDocument?.text?.length === 0;
   }
 
   async #waitForTextarea(maxWait = 2000) {
@@ -1036,5 +952,9 @@ export default class SharedEditManager extends Service {
 
   get #postId() {
     return this.composer.model?.post?.id;
+  }
+
+  get #activePostId() {
+    return this.currentPostId || this.#postId;
   }
 }

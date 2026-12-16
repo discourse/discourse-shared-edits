@@ -1,4 +1,5 @@
 import { service } from "@ember/service";
+import DiscardDraftModal from "discourse/components/modal/discard-draft";
 import { withPluginApi } from "discourse/lib/plugin-api";
 import { debugWarn } from "../lib/shared-edits/debug";
 
@@ -122,24 +123,29 @@ export default {
             }
 
             async close() {
-              const wasSharedEdit = this.model?.action === SHARED_EDIT_ACTION;
+              if (this.model?.action !== SHARED_EDIT_ACTION) {
+                return super.close(...arguments);
+              }
 
-              // Suppress composer observer during close to prevent Y.Text from being
-              // wiped when model.reply is cleared
-              if (wasSharedEdit) {
-                this.sharedEditManager.suppressComposerChange = true;
+              if (this.sharedEditManager.blockedWordsMessage) {
+                return this.modal.show(DiscardDraftModal, {
+                  model: {
+                    confirmMessageKey: "shared_edits.discard_blocked_changes",
+                    discardButtonKey: "post.cancel_composer.discard_edit",
+                    onDestroyDraft: () => {
+                      this.sharedEditManager.discard();
+                      return super.close(...arguments);
+                    },
+                    onCancelDiscard: () => {},
+                  },
+                });
               }
-              try {
-                const result = await super.close(...arguments);
-                if (wasSharedEdit) {
-                  await this.sharedEditManager.commit();
-                }
-                return result;
-              } finally {
-                if (wasSharedEdit) {
-                  this.sharedEditManager.suppressComposerChange = false;
-                }
+
+              if (!(await this.sharedEditManager.commit())) {
+                return;
               }
+
+              return super.close(...arguments);
             }
 
             save() {

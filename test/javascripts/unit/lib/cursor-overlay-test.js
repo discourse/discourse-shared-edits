@@ -1,6 +1,8 @@
 import { setupTest } from "ember-qunit";
 import { module, test } from "qunit";
-import CursorOverlay from "discourse/plugins/discourse-shared-edits/discourse/lib/cursor-overlay";
+import CursorOverlay, {
+  cursorColor,
+} from "discourse/plugins/discourse-shared-edits/discourse/lib/cursor-overlay";
 
 module("Unit | Lib | cursor-overlay", function (hooks) {
   setupTest(hooks);
@@ -60,42 +62,42 @@ module("Unit | Lib | cursor-overlay", function (hooks) {
     assert.strictEqual(cursor.user.user_id, 123, "User ID is stored");
   });
 
-  test("getColor returns CSS variable based on user id", function (assert) {
+  test("cursorColor returns CSS variable based on user id", function (assert) {
     // Test cycling through 7 colors
     assert.strictEqual(
-      overlay.getColor(0),
+      cursorColor(0),
       "var(--shared-edit-color-1)",
       "User ID 0 gets color 1"
     );
     assert.strictEqual(
-      overlay.getColor(1),
+      cursorColor(1),
       "var(--shared-edit-color-2)",
       "User ID 1 gets color 2"
     );
     assert.strictEqual(
-      overlay.getColor(6),
+      cursorColor(6),
       "var(--shared-edit-color-7)",
       "User ID 6 gets color 7"
     );
     assert.strictEqual(
-      overlay.getColor(7),
+      cursorColor(7),
       "var(--shared-edit-color-1)",
       "User ID 7 wraps to color 1"
     );
     assert.strictEqual(
-      overlay.getColor(14),
+      cursorColor(14),
       "var(--shared-edit-color-1)",
       "User ID 14 wraps to color 1"
     );
 
     // Test null/undefined handling
     assert.strictEqual(
-      overlay.getColor(null),
+      cursorColor(null),
       "var(--shared-edit-color-1)",
       "Null user ID defaults to color 1"
     );
     assert.strictEqual(
-      overlay.getColor(undefined),
+      cursorColor(undefined),
       "var(--shared-edit-color-1)",
       "Undefined user ID defaults to color 1"
     );

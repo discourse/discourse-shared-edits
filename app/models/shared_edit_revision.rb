@@ -85,10 +85,8 @@ class SharedEditRevision < ActiveRecord::Base
       Post.where(id: post_id).lock.pick(:id)
       latest = where(post_id: post_id).order(version: :desc).first
       if !latest
-        raise DiscourseSharedEdits::StateValidator::SharedEditsNotInitializedError.new(
-                "shared edits not initialized",
-                post_id: post_id,
-              )
+        raise DiscourseSharedEdits::StateValidator::SharedEditsNotInitializedError,
+              "shared edits not initialized"
       end
 
       ensure_document_id!(post_id, latest)
@@ -517,10 +515,8 @@ class SharedEditRevision < ActiveRecord::Base
           Post.where(id: post_id).lock.pick(:id)
           latest = SharedEditRevision.where(post_id: post_id).order("version desc").first
           if !latest
-            raise DiscourseSharedEdits::StateValidator::SharedEditsNotInitializedError.new(
-                    "shared edits not initialized",
-                    post_id: post_id,
-                  )
+            raise DiscourseSharedEdits::StateValidator::SharedEditsNotInitializedError,
+                  "shared edits not initialized"
           end
 
           current_document_version = latest.document_id
@@ -540,15 +536,12 @@ class SharedEditRevision < ActiveRecord::Base
               if validation[:missing_update].present?
                 raise DiscourseSharedEdits::StateValidator::StateDivergedError.new(
                         "Client state vector is behind server",
-                        post_id: post_id,
                         missing_update: validation[:missing_update],
                       )
               end
 
-              raise DiscourseSharedEdits::StateValidator::InvalidUpdateError.new(
-                      "Invalid state vector: #{validation[:error]}",
-                      post_id: post_id,
-                    )
+              raise DiscourseSharedEdits::StateValidator::InvalidUpdateError,
+                    "Invalid state vector: #{validation[:error]}"
             end
           end
 
@@ -611,10 +604,8 @@ class SharedEditRevision < ActiveRecord::Base
     )
     result
   rescue MiniRacer::RuntimeError, MiniRacer::ParseError, ArgumentError => e
-    raise DiscourseSharedEdits::StateValidator::StateCorruptionError.new(
-            "Yjs operation failed: #{e.message}",
-            post_id: post_id,
-          )
+    raise DiscourseSharedEdits::StateValidator::StateCorruptionError,
+          "Yjs operation failed: #{e.message}"
   end
 end
 

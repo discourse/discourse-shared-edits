@@ -1,154 +1,187 @@
 import { click, fillIn, waitUntil } from "@ember/test-helpers";
 import { test } from "qunit";
-import { parsePostData } from "discourse/tests/helpers/create-pretender";
+import pretender, { response } from "discourse/tests/helpers/create-pretender";
 import {
   acceptance,
   publishToMessageBus,
 } from "discourse/tests/helpers/qunit-helpers";
 import { i18n } from "discourse-i18n";
+import { SHARED_EDITS_ERRORS } from "discourse/plugins/discourse-shared-edits/discourse/lib/shared-edits/protocol";
 import {
   getTextarea,
   openSharedEditComposer,
+  setupSharedEditsPretender,
   uint8ArrayToBase64,
   waitForSharedEditManager,
   waitForYjs,
 } from "../helpers/shared-edits-helpers";
 
 const TEXTAREA_SELECTOR = "#reply-control textarea.d-editor-input";
+const NOTICE_SELECTOR = ".leave-shared-edit__notice";
+const DONE_SELECTOR = ".leave-shared-edit .btn-primary";
+const HTTP_BAD_REQUEST = 400;
+const HTTP_UNPROCESSABLE_ENTITY = 422;
+const BLOCKED_WORDS_MESSAGE =
+  "Your changes aren't being saved because “forbidden” isn't allowed.";
+
+function blockedWordsResponse() {
+  return response(HTTP_UNPROCESSABLE_ENTITY, {
+    error: SHARED_EDITS_ERRORS.BLOCKED_WORDS,
+    message: BLOCKED_WORDS_MESSAGE,
+  });
+}
+
+async function publishRemoteEdit(manager, Y, edit) {
+  const remoteDoc = new Y.Doc();
+  Y.applyUpdate(remoteDoc, Y.encodeStateAsUpdate(manager.doc));
+  const stateVector = Y.encodeStateVector(remoteDoc);
+  edit(remoteDoc.getText("post"));
+  const update = Y.encodeStateAsUpdate(remoteDoc, stateVector);
+  remoteDoc.destroy();
+
+  await publishToMessageBus("/shared_edits/398", {
+    client_id: "remote-client",
+    user_id: 999,
+    username: "remote_user",
+    update: uint8ArrayToBase64(update),
+  });
+}
 
 acceptance("Discourse Shared Edits | Text Synchronization", function (needs) {
   let putRequests;
+  let commitCalls;
+  let putResponse;
 
   needs.user({ can_toggle_shared_edits: true });
   needs.settings({ shared_edits_enabled: true });
 
   needs.pretender((server, helper) => {
-    putRequests = [];
-
-    server.put("/shared_edits/p/:id/enable.json", () =>
-      helper.response({ success: "OK" })
-    );
-
-    server.get("/posts/:id.json", () =>
-      helper.response({
-        id: 398,
-        raw: "initial content",
-      })
-    );
-
-    server.get("/shared_edits/p/:id", () =>
-      helper.response({
-        state: "",
-        raw: "initial content",
-        version: 1,
-        document_version: 1,
-        message_bus_last_id: 0,
-      })
-    );
-
-    server.put("/shared_edits/p/:id", (request) => {
-      if (request.requestBody) {
-        putRequests.push(parsePostData(request.requestBody));
-      }
-      return helper.response({ success: "OK" });
-    });
-
-    server.put("/shared_edits/p/:id/commit.json", () =>
-      helper.response({ success: "OK" })
-    );
+    putResponse = null;
+    ({ requestBodies: putRequests, commitCalls } = setupSharedEditsPretender(
+      server,
+      helper,
+      { initialRaw: "initial content", onPut: () => putResponse }
+    ));
   });
 
-  test("local changes are synced to Y.Text", async function (assert) {
-    await openSharedEditComposer();
+  test("shows a notice next to Done while blocked words are rejected", async function (assert) {
+    putResponse = blockedWordsResponse();
 
+    await openSharedEditComposer();
+    await waitForSharedEditManager(this.container);
+    await fillIn(TEXTAREA_SELECTOR, "initial content forbidden");
+    await waitUntil(() => document.querySelector(NOTICE_SELECTOR));
+
+    assert
+      .dom(NOTICE_SELECTOR)
+      .hasText(BLOCKED_WORDS_MESSAGE, "the server message is shown");
+    assert.dom(".dialog-body").doesNotExist("no modal interrupts typing");
+
+    putResponse = null;
+    await fillIn(TEXTAREA_SELECTOR, "initial content");
+    await waitUntil(() => !document.querySelector(NOTICE_SELECTOR));
+
+    assert
+      .dom(NOTICE_SELECTOR)
+      .doesNotExist("the notice clears once an update is accepted");
+  });
+
+  test("Done keeps the composer open when saving fails", async function (assert) {
+    pretender.put("/shared_edits/p/:id/commit.json", () =>
+      response(HTTP_UNPROCESSABLE_ENTITY, {
+        error: SHARED_EDITS_ERRORS.COMMIT_FAILED,
+      })
+    );
+
+    await openSharedEditComposer();
+    await waitForSharedEditManager(this.container);
+    await fillIn(TEXTAREA_SELECTOR, "initial content edited");
+    await click(DONE_SELECTOR);
+
+    assert.dom(".dialog-body").exists("the failure is reported");
+    assert.dom("#reply-control.open").exists("the composer stays open");
+  });
+
+  test("disables Done and confirms before discarding blocked changes", async function (assert) {
+    putResponse = blockedWordsResponse();
+
+    await openSharedEditComposer();
+    await waitForSharedEditManager(this.container);
+    await fillIn(TEXTAREA_SELECTOR, "initial content forbidden");
+    await waitUntil(() => document.querySelector(NOTICE_SELECTOR));
+
+    assert.dom(DONE_SELECTOR).isDisabled("Done can't save rejected changes");
+
+    await click(".toggle-save-and-close");
+
+    assert
+      .dom(".discard-draft-modal .instructions")
+      .hasText(
+        i18n("shared_edits.discard_blocked_changes"),
+        "closing asks before discarding, like core's composer"
+      );
+
+    await click(".discard-draft-modal__discard-btn");
+
+    assert.dom("#reply-control.open").doesNotExist("the composer closes");
+    assert.strictEqual(commitCalls.length, 0, "nothing is committed");
+  });
+
+  test("shows an alert when an update is invalid", async function (assert) {
+    putResponse = response(HTTP_BAD_REQUEST, {
+      error: SHARED_EDITS_ERRORS.INVALID_UPDATE,
+    });
+
+    await openSharedEditComposer();
+    await waitForSharedEditManager(this.container);
+    await fillIn(TEXTAREA_SELECTOR, "initial content changed");
+    await waitUntil(() => document.querySelector(".dialog-body"));
+
+    assert
+      .dom(".dialog-body")
+      .hasText(
+        i18n("shared_edits.errors.invalid_update"),
+        "the invalid update alert is shown"
+      );
+  });
+
+  test("local edits update Y.Text and are sent to the server", async function (assert) {
+    await openSharedEditComposer();
     const manager = await waitForSharedEditManager(this.container);
-    await waitForYjs();
 
     assert.strictEqual(
       manager.text.toString(),
       "initial content",
-      "Initial content is correct"
+      "starts from the server text"
     );
 
-    // Type in the textarea
-    await fillIn(TEXTAREA_SELECTOR, "initial content modified");
+    for (const value of [
+      "PREFIX initial content",
+      "initient",
+      "initial text",
+    ]) {
+      await fillIn(TEXTAREA_SELECTOR, value);
+      assert.strictEqual(
+        manager.text.toString(),
+        value,
+        `Y.Text follows the composer: ${value}`
+      );
+    }
 
-    // Y.Text should be updated
+    await waitUntil(() => putRequests.some((payload) => payload.update));
+    const payload = putRequests.find((request) => request.update);
+
+    assert.true(Boolean(payload.client_id), "the client id is sent");
     assert.strictEqual(
-      manager.text.toString(),
-      "initial content modified",
-      "Y.Text reflects local changes"
-    );
-  });
-
-  test("Y.Text changes trigger PUT to server with update payload", async function (assert) {
-    await openSharedEditComposer();
-
-    await waitForSharedEditManager(this.container);
-    await waitForYjs();
-
-    putRequests.length = 0;
-
-    // Make a local change
-    await fillIn(TEXTAREA_SELECTOR, "initial content with update");
-
-    // Wait for throttled send (350ms throttle)
-    await waitUntil(() => putRequests.length > 0, { timeout: 1000 });
-
-    assert.true(putRequests.length > 0, "PUT request was made");
-
-    const payload = putRequests[putRequests.length - 1];
-    assert.true(Boolean(payload.update), "Payload contains update field");
-    assert.true(Boolean(payload.client_id), "Payload contains client_id");
-  });
-
-  test("multiple rapid changes are batched via throttling", async function (assert) {
-    await openSharedEditComposer();
-
-    const manager = await waitForSharedEditManager(this.container);
-    await waitForYjs();
-
-    putRequests.length = 0;
-
-    // Make rapid changes directly to Y.Doc to test throttling
-    // (fillIn waits for application to settle, which defeats throttle testing)
-    manager.doc.transact(() => {
-      manager.text.delete(0, manager.text.length);
-      manager.text.insert(0, "change 1");
-    }, manager);
-
-    manager.doc.transact(() => {
-      manager.text.delete(0, manager.text.length);
-      manager.text.insert(0, "change 2");
-    }, manager);
-
-    manager.doc.transact(() => {
-      manager.text.delete(0, manager.text.length);
-      manager.text.insert(0, "change 3");
-    }, manager);
-
-    // Wait for throttle to complete (350ms + buffer)
-    await waitUntil(() => putRequests.length > 0, { timeout: 1000 });
-
-    // With throttling, rapid changes should be batched into fewer requests
-    // The exact count depends on timing, but should be less than 3 separate requests
-    assert.true(
-      putRequests.length >= 1,
-      `At least one PUT request was made (got ${putRequests.length})`
-    );
-
-    // The final state should be correct
-    assert.strictEqual(
-      manager.text.toString(),
-      "change 3",
-      "Final Y.Text state is correct"
+      payload.document_version,
+      "1",
+      "the document version is sent"
     );
   });
 
   test("ignores a replacement event already included in the fetched state", async function (assert) {
     await openSharedEditComposer();
     const manager = await waitForSharedEditManager(this.container);
-    await waitForYjs();
     await fillIn(TEXTAREA_SELECTOR, "current local text");
 
     await publishToMessageBus("/shared_edits/398", {
@@ -168,7 +201,6 @@ acceptance("Discourse Shared Edits | Text Synchronization", function (needs) {
   test("replacement resync does not restore text from the replaced document", async function (assert) {
     await openSharedEditComposer();
     const manager = await waitForSharedEditManager(this.container);
-    await waitForYjs();
     await fillIn(TEXTAREA_SELECTOR, "text from the replaced document");
 
     await publishToMessageBus("/shared_edits/398", {
@@ -181,153 +213,38 @@ acceptance("Discourse Shared Edits | Text Synchronization", function (needs) {
 
     assert
       .dom(".dialog-body")
-      .hasText(i18n("shared_edits.errors.document_replaced"));
+      .hasText(
+        i18n("shared_edits.errors.document_replaced"),
+        "the replacement is explained"
+      );
     await click(".dialog-footer .btn-primary");
-    assert.strictEqual(
-      getTextarea().value,
-      "initial content",
-      "the replacement state remains authoritative"
-    );
+    assert
+      .dom(TEXTAREA_SELECTOR)
+      .hasValue(
+        "initial content",
+        "the replacement state remains authoritative"
+      );
   });
 
-  test("remote updates via message bus update textarea", async function (assert) {
+  test("remote updates reach the textarea and preserve the local cursor", async function (assert) {
     await openSharedEditComposer();
-
     const manager = await waitForSharedEditManager(this.container);
     const Y = await waitForYjs();
-
-    // Clone the current document state (required for Yjs merge to work)
-    const clonedDoc = new Y.Doc();
-    const currentState = Y.encodeStateAsUpdate(manager.doc);
-    Y.applyUpdate(clonedDoc, currentState);
-    const clonedText = clonedDoc.getText("post");
-
-    // Record state vector before making changes
-    const prevState = Y.encodeStateVector(clonedDoc);
-
-    // Make a change in the cloned doc
-    clonedText.insert(clonedText.toString().length, " remote addition");
-
-    // Generate delta update (only the new changes)
-    const update = Y.encodeStateAsUpdate(clonedDoc, prevState);
-    const base64Update = uint8ArrayToBase64(update);
-
-    // Publish the remote update
-    await publishToMessageBus("/shared_edits/398", {
-      client_id: "remote-client",
-      user_id: 999,
-      username: "remote_user",
-      update: base64Update,
-    });
-
-    // Wait for the update to be applied
-    await waitUntil(() => manager.text.toString().includes("remote addition"), {
-      timeout: 2000,
-    });
-
+    const cursorPosition = "initial".length;
     const textarea = getTextarea();
-    assert.true(
-      textarea.value.includes("remote addition"),
-      "Textarea content includes remote addition"
-    );
-  });
-
-  test("remote updates preserve local cursor position", async function (assert) {
-    await openSharedEditComposer();
-
-    const manager = await waitForSharedEditManager(this.container);
-    const Y = await waitForYjs();
-
-    const textarea = getTextarea();
-
-    // Set cursor position in the middle
     textarea.focus();
-    const cursorPos = 7; // After "initial"
-    textarea.setSelectionRange(cursorPos, cursorPos);
+    textarea.setSelectionRange(cursorPosition, cursorPosition);
 
-    const originalCursorPos = textarea.selectionStart;
+    await publishRemoteEdit(manager, Y, (text) => text.insert(0, "PREFIX "));
+    await waitUntil(() => manager.text.toString().startsWith("PREFIX"));
 
-    // Clone the current document state (required for Yjs merge to work)
-    const clonedDoc = new Y.Doc();
-    const currentState = Y.encodeStateAsUpdate(manager.doc);
-    Y.applyUpdate(clonedDoc, currentState);
-    const clonedText = clonedDoc.getText("post");
-
-    // Record state vector before making changes
-    const prevState = Y.encodeStateVector(clonedDoc);
-
-    // Insert at the beginning of the cloned doc
-    clonedText.insert(0, "PREFIX ");
-
-    // Generate delta update (only the new changes)
-    const update = Y.encodeStateAsUpdate(clonedDoc, prevState);
-    const base64Update = uint8ArrayToBase64(update);
-
-    await publishToMessageBus("/shared_edits/398", {
-      client_id: "remote-client",
-      user_id: 999,
-      username: "remote_user",
-      update: base64Update,
-    });
-
-    await waitUntil(() => manager.text.toString().includes("PREFIX"), {
-      timeout: 2000,
-    });
-
-    // Cursor should have shifted by the length of inserted text
-    const expectedNewPos = originalCursorPos + "PREFIX ".length;
+    assert
+      .dom(TEXTAREA_SELECTOR)
+      .hasValue("PREFIX initial content", "the remote insertion is shown");
     assert.strictEqual(
       textarea.selectionStart,
-      expectedNewPos,
-      "Cursor position was adjusted for remote insertion"
-    );
-  });
-
-  test("applyDiff handles insert at beginning of text", async function (assert) {
-    await openSharedEditComposer();
-
-    const manager = await waitForSharedEditManager(this.container);
-    await waitForYjs();
-
-    // Insert at the beginning via composer
-    await fillIn(TEXTAREA_SELECTOR, "PREFIX initial content");
-
-    assert.strictEqual(
-      manager.text.toString(),
-      "PREFIX initial content",
-      "Text was correctly updated with prefix"
-    );
-  });
-
-  test("applyDiff handles delete in middle of text", async function (assert) {
-    await openSharedEditComposer();
-
-    const manager = await waitForSharedEditManager(this.container);
-    await waitForYjs();
-
-    // Delete "al cont" from "initial content" -> "initient"
-    await fillIn(TEXTAREA_SELECTOR, "initient");
-
-    assert.strictEqual(
-      manager.text.toString(),
-      "initient",
-      "Text was correctly updated with deletion"
-    );
-  });
-
-  test("applyDiff handles replacement (delete + insert)", async function (assert) {
-    await openSharedEditComposer();
-
-    const manager = await waitForSharedEditManager(this.container);
-    await waitForYjs();
-
-    // Replace "content" with "text"
-    await fillIn(TEXTAREA_SELECTOR, "initial text");
-
-    assert.strictEqual(
-      manager.text.toString(),
-      "initial text",
-      "Text was correctly updated with replacement"
+      cursorPosition + "PREFIX ".length,
+      "the cursor shifts with the remote insertion"
     );
   });
 });
