@@ -67,34 +67,14 @@ RSpec.describe DiscourseSharedEdits::RevisionController do
         expect(response.status).to eq(403)
       end
     end
-  end
 
-  describe "restricted category authorization" do
-    before { sign_in tl4_user }
+    describe "restricted category authorization" do
+      before { sign_in tl4_user }
 
-    it "returns 403 for enable on a post in a restricted category" do
-      put "/shared_edits/p/#{private_post.id}/enable"
-      expect(response.status).to eq(403)
-    end
-
-    it "returns 403 for disable on a post in a restricted category" do
-      put "/shared_edits/p/#{private_post.id}/disable"
-      expect(response.status).to eq(403)
-    end
-
-    it "returns 403 for health on a post in a restricted category" do
-      get "/shared_edits/p/#{private_post.id}/health"
-      expect(response.status).to eq(403)
-    end
-
-    it "returns 403 for recover on a post in a restricted category" do
-      post "/shared_edits/p/#{private_post.id}/recover"
-      expect(response.status).to eq(403)
-    end
-
-    it "returns 403 for reset on a post in a restricted category" do
-      post "/shared_edits/p/#{private_post.id}/reset"
-      expect(response.status).to eq(403)
+      it "returns 403 for enable on a post in a restricted category" do
+        put "/shared_edits/p/#{private_post.id}/enable"
+        expect(response.status).to eq(403)
+      end
     end
   end
 
@@ -165,6 +145,261 @@ RSpec.describe DiscourseSharedEdits::RevisionController do
 
         post1.reload
         expect(post1.custom_fields[DiscourseSharedEdits::SHARED_EDITS_ENABLED]).to be_nil
+      end
+    end
+
+    describe "restricted category authorization" do
+      before { sign_in tl4_user }
+
+      it "returns 403 for disable on a post in a restricted category" do
+        put "/shared_edits/p/#{private_post.id}/disable"
+        expect(response.status).to eq(403)
+      end
+    end
+  end
+
+  describe "#health" do
+    context "when admin" do
+      before do
+        sign_in admin
+        SharedEditRevision.toggle_shared_edits!(post1.id, true)
+      end
+
+      it "returns health status for a post" do
+        get "/shared_edits/p/#{post1.id}/health"
+
+        expect(response.status).to eq(200)
+        body = response.parsed_body
+        expect(body["healthy"]).to eq(true)
+        expect(body["state"]).to eq("initialized")
+        expect(body["current_text"]).to eq(post1.raw)
+      end
+
+      it "detects corrupted state" do
+        revision = SharedEditRevision.where(post_id: post1.id).first
+        revision.update_column(:raw, Base64.strict_encode64("corrupted"))
+
+        get "/shared_edits/p/#{post1.id}/health"
+
+        expect(response.status).to eq(200)
+        body = response.parsed_body
+        expect(body["healthy"]).to eq(false)
+        expect(body["errors"]).not_to be_empty
+      end
+
+      it "returns not_initialized for posts without shared edits" do
+        post2 = Fabricate(:post)
+
+        get "/shared_edits/p/#{post2.id}/health"
+
+        expect(response.status).to eq(200)
+        body = response.parsed_body
+        expect(body["state"]).to eq("not_initialized")
+      end
+    end
+
+    context "when regular user" do
+      before { sign_in user }
+
+      it "returns 403" do
+        get "/shared_edits/p/#{post1.id}/health"
+        expect(response.status).to eq(403)
+      end
+    end
+
+    describe "restricted category authorization" do
+      before { sign_in tl4_user }
+
+      it "returns 403 for health on a post in a restricted category" do
+        get "/shared_edits/p/#{private_post.id}/health"
+        expect(response.status).to eq(403)
+      end
+    end
+  end
+
+  describe "#recover" do
+    context "when admin" do
+      before do
+        sign_in admin
+        SharedEditRevision.toggle_shared_edits!(post1.id, true)
+      end
+
+      it "recovers corrupted state" do
+        revision = SharedEditRevision.where(post_id: post1.id).first
+        revision.update_column(:raw, Base64.strict_encode64("corrupted"))
+
+        messages =
+          MessageBus.track_publish("/shared_edits/#{post1.id}") do
+            post "/shared_edits/p/#{post1.id}/recover"
+          end
+
+        expect(response.status).to eq(200)
+        body = response.parsed_body
+        expect(body["success"]).to eq(true)
+
+        expect(messages.length).to eq(1)
+        expect(messages.first.data[:action]).to eq("resync")
+        expect(messages.first.data[:replace]).to eq(true)
+        expect(messages.first.data[:document_version]).to eq(
+          SharedEditRevision.current_document_version(post1.id),
+        )
+      end
+
+      it "refuses to recover healthy state without force" do
+        post "/shared_edits/p/#{post1.id}/recover"
+
+        expect(response.status).to eq(422)
+        body = response.parsed_body
+        expect(body["success"]).to eq(false)
+        expect(body["message"]).to include("healthy")
+      end
+
+      it "recovers healthy state with force parameter" do
+        post "/shared_edits/p/#{post1.id}/recover", params: { force: "true" }
+
+        expect(response.status).to eq(200)
+        body = response.parsed_body
+        expect(body["success"]).to eq(true)
+      end
+
+      it "returns 404 for non-existent post" do
+        post "/shared_edits/p/999999/recover"
+        expect(response.status).to eq(404)
+      end
+    end
+
+    context "when regular user" do
+      before { sign_in user }
+
+      it "returns 403" do
+        post "/shared_edits/p/#{post1.id}/recover"
+        expect(response.status).to eq(403)
+      end
+    end
+
+    describe "restricted category authorization" do
+      before { sign_in tl4_user }
+
+      it "returns 403 for recover on a post in a restricted category" do
+        post "/shared_edits/p/#{private_post.id}/recover"
+        expect(response.status).to eq(403)
+      end
+    end
+  end
+
+  describe "#reset" do
+    def latest_state_for(post)
+      SharedEditRevision.where(post_id: post.id).order("version desc").limit(1).pluck(:raw).first
+    end
+
+    context "when admin" do
+      before do
+        sign_in admin
+        SharedEditRevision.toggle_shared_edits!(post1.id, true)
+      end
+
+      it "resets history and notifies clients" do
+        # Make some edits to build up history
+        state = latest_state_for(post1)
+        update = DiscourseSharedEdits::Yjs.update_from_state(state, "Edit 1")
+        SharedEditRevision.revise!(
+          post_id: post1.id,
+          user_id: admin.id,
+          client_id: "test",
+          update: update,
+          document_version: SharedEditRevision.current_document_version(post1.id),
+        )
+
+        state = latest_state_for(post1)
+        update = DiscourseSharedEdits::Yjs.update_from_state(state, "Edit 2")
+        SharedEditRevision.revise!(
+          post_id: post1.id,
+          user_id: admin.id,
+          client_id: "test",
+          update: update,
+          document_version: SharedEditRevision.current_document_version(post1.id),
+        )
+
+        expect(SharedEditRevision.where(post_id: post1.id).count).to eq(3)
+
+        messages =
+          MessageBus.track_publish("/shared_edits/#{post1.id}") do
+            post "/shared_edits/p/#{post1.id}/reset"
+          end
+
+        expect(response.status).to eq(200)
+        body = response.parsed_body
+        expect(body["success"]).to eq(true)
+        expect(body["version"]).to eq(1)
+
+        expect(SharedEditRevision.where(post_id: post1.id).count).to eq(1)
+
+        expect(messages.length).to eq(1)
+        expect(messages.first.data[:action]).to eq("resync")
+        expect(messages.first.data[:replace]).to eq(true)
+        expect(messages.first.data[:document_version]).to eq(
+          SharedEditRevision.current_document_version(post1.id),
+        )
+      end
+
+      it "commits pending changes before reset" do
+        state = latest_state_for(post1)
+        new_content = "New content from edit"
+        update = DiscourseSharedEdits::Yjs.update_from_state(state, new_content)
+        SharedEditRevision.revise!(
+          post_id: post1.id,
+          user_id: admin.id,
+          client_id: "test",
+          update: update,
+          document_version: SharedEditRevision.current_document_version(post1.id),
+        )
+
+        post "/shared_edits/p/#{post1.id}/reset"
+
+        expect(response.status).to eq(200)
+        post1.reload
+        expect(post1.raw).to eq(new_content)
+      end
+
+      it "does not reset history when pending changes cannot be committed" do
+        state = latest_state_for(post1)
+        update = DiscourseSharedEdits::Yjs.update_from_state(state, "pending change before reset")
+        SharedEditRevision.revise!(
+          post_id: post1.id,
+          user_id: admin.id,
+          client_id: "test",
+          update: update,
+          document_version: SharedEditRevision.current_document_version(post1.id),
+        )
+
+        revision_count = SharedEditRevision.where(post_id: post1.id).count
+        post1.topic.update!(closed: true)
+
+        post "/shared_edits/p/#{post1.id}/reset"
+
+        expect(response.status).to eq(422)
+        expect(response.parsed_body["error"]).to eq(
+          DiscourseSharedEdits::Protocol::Errors::RESET_FAILED,
+        )
+        expect(SharedEditRevision.where(post_id: post1.id).count).to eq(revision_count)
+      end
+    end
+
+    context "when regular user" do
+      before { sign_in user }
+
+      it "returns 403" do
+        post "/shared_edits/p/#{post1.id}/reset"
+        expect(response.status).to eq(403)
+      end
+    end
+
+    describe "restricted category authorization" do
+      before { sign_in tl4_user }
+
+      it "returns 403 for reset on a post in a restricted category" do
+        post "/shared_edits/p/#{private_post.id}/reset"
+        expect(response.status).to eq(403)
       end
     end
   end
@@ -1023,225 +1258,6 @@ RSpec.describe DiscourseSharedEdits::RevisionController do
         expect(response.status).to eq(429)
       ensure
         RateLimiter.disable
-      end
-    end
-  end
-
-  describe "#health" do
-    context "when admin" do
-      before do
-        sign_in admin
-        SharedEditRevision.toggle_shared_edits!(post1.id, true)
-      end
-
-      it "returns health status for a post" do
-        get "/shared_edits/p/#{post1.id}/health"
-
-        expect(response.status).to eq(200)
-        body = response.parsed_body
-        expect(body["healthy"]).to eq(true)
-        expect(body["state"]).to eq("initialized")
-        expect(body["current_text"]).to eq(post1.raw)
-      end
-
-      it "detects corrupted state" do
-        revision = SharedEditRevision.where(post_id: post1.id).first
-        revision.update_column(:raw, Base64.strict_encode64("corrupted"))
-
-        get "/shared_edits/p/#{post1.id}/health"
-
-        expect(response.status).to eq(200)
-        body = response.parsed_body
-        expect(body["healthy"]).to eq(false)
-        expect(body["errors"]).not_to be_empty
-      end
-
-      it "returns not_initialized for posts without shared edits" do
-        post2 = Fabricate(:post)
-
-        get "/shared_edits/p/#{post2.id}/health"
-
-        expect(response.status).to eq(200)
-        body = response.parsed_body
-        expect(body["state"]).to eq("not_initialized")
-      end
-    end
-
-    context "when regular user" do
-      before { sign_in user }
-
-      it "returns 403" do
-        get "/shared_edits/p/#{post1.id}/health"
-        expect(response.status).to eq(403)
-      end
-    end
-  end
-
-  describe "#recover" do
-    context "when admin" do
-      before do
-        sign_in admin
-        SharedEditRevision.toggle_shared_edits!(post1.id, true)
-      end
-
-      it "recovers corrupted state" do
-        revision = SharedEditRevision.where(post_id: post1.id).first
-        revision.update_column(:raw, Base64.strict_encode64("corrupted"))
-
-        messages =
-          MessageBus.track_publish("/shared_edits/#{post1.id}") do
-            post "/shared_edits/p/#{post1.id}/recover"
-          end
-
-        expect(response.status).to eq(200)
-        body = response.parsed_body
-        expect(body["success"]).to eq(true)
-
-        expect(messages.length).to eq(1)
-        expect(messages.first.data[:action]).to eq("resync")
-        expect(messages.first.data[:replace]).to eq(true)
-        expect(messages.first.data[:document_version]).to eq(
-          SharedEditRevision.current_document_version(post1.id),
-        )
-      end
-
-      it "refuses to recover healthy state without force" do
-        post "/shared_edits/p/#{post1.id}/recover"
-
-        expect(response.status).to eq(422)
-        body = response.parsed_body
-        expect(body["success"]).to eq(false)
-        expect(body["message"]).to include("healthy")
-      end
-
-      it "recovers healthy state with force parameter" do
-        post "/shared_edits/p/#{post1.id}/recover", params: { force: "true" }
-
-        expect(response.status).to eq(200)
-        body = response.parsed_body
-        expect(body["success"]).to eq(true)
-      end
-
-      it "returns 404 for non-existent post" do
-        post "/shared_edits/p/999999/recover"
-        expect(response.status).to eq(404)
-      end
-    end
-
-    context "when regular user" do
-      before { sign_in user }
-
-      it "returns 403" do
-        post "/shared_edits/p/#{post1.id}/recover"
-        expect(response.status).to eq(403)
-      end
-    end
-  end
-
-  describe "#reset" do
-    def latest_state_for(post)
-      SharedEditRevision.where(post_id: post.id).order("version desc").limit(1).pluck(:raw).first
-    end
-
-    context "when admin" do
-      before do
-        sign_in admin
-        SharedEditRevision.toggle_shared_edits!(post1.id, true)
-      end
-
-      it "resets history and notifies clients" do
-        # Make some edits to build up history
-        state = latest_state_for(post1)
-        update = DiscourseSharedEdits::Yjs.update_from_state(state, "Edit 1")
-        SharedEditRevision.revise!(
-          post_id: post1.id,
-          user_id: admin.id,
-          client_id: "test",
-          update: update,
-          document_version: SharedEditRevision.current_document_version(post1.id),
-        )
-
-        state = latest_state_for(post1)
-        update = DiscourseSharedEdits::Yjs.update_from_state(state, "Edit 2")
-        SharedEditRevision.revise!(
-          post_id: post1.id,
-          user_id: admin.id,
-          client_id: "test",
-          update: update,
-          document_version: SharedEditRevision.current_document_version(post1.id),
-        )
-
-        expect(SharedEditRevision.where(post_id: post1.id).count).to eq(3)
-
-        messages =
-          MessageBus.track_publish("/shared_edits/#{post1.id}") do
-            post "/shared_edits/p/#{post1.id}/reset"
-          end
-
-        expect(response.status).to eq(200)
-        body = response.parsed_body
-        expect(body["success"]).to eq(true)
-        expect(body["version"]).to eq(1)
-
-        expect(SharedEditRevision.where(post_id: post1.id).count).to eq(1)
-
-        expect(messages.length).to eq(1)
-        expect(messages.first.data[:action]).to eq("resync")
-        expect(messages.first.data[:replace]).to eq(true)
-        expect(messages.first.data[:document_version]).to eq(
-          SharedEditRevision.current_document_version(post1.id),
-        )
-      end
-
-      it "commits pending changes before reset" do
-        state = latest_state_for(post1)
-        new_content = "New content from edit"
-        update = DiscourseSharedEdits::Yjs.update_from_state(state, new_content)
-        SharedEditRevision.revise!(
-          post_id: post1.id,
-          user_id: admin.id,
-          client_id: "test",
-          update: update,
-          document_version: SharedEditRevision.current_document_version(post1.id),
-        )
-
-        post "/shared_edits/p/#{post1.id}/reset"
-
-        expect(response.status).to eq(200)
-        post1.reload
-        expect(post1.raw).to eq(new_content)
-      end
-
-      it "does not reset history when pending changes cannot be committed" do
-        state = latest_state_for(post1)
-        update = DiscourseSharedEdits::Yjs.update_from_state(state, "pending change before reset")
-        SharedEditRevision.revise!(
-          post_id: post1.id,
-          user_id: admin.id,
-          client_id: "test",
-          update: update,
-          document_version: SharedEditRevision.current_document_version(post1.id),
-        )
-
-        revision_count = SharedEditRevision.where(post_id: post1.id).count
-        post1.topic.update!(closed: true)
-
-        post "/shared_edits/p/#{post1.id}/reset"
-
-        expect(response.status).to eq(422)
-        expect(response.parsed_body["error"]).to eq(
-          DiscourseSharedEdits::Protocol::Errors::RESET_FAILED,
-        )
-        expect(SharedEditRevision.where(post_id: post1.id).count).to eq(revision_count)
-      end
-    end
-
-    context "when regular user" do
-      before { sign_in user }
-
-      it "returns 403" do
-        post "/shared_edits/p/#{post1.id}/reset"
-        expect(response.status).to eq(403)
       end
     end
   end
